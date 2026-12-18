@@ -1,5 +1,6 @@
-ARG target_base_image=ubuntu:24.04
-FROM ${target_base_image}
+ARG target_base_image
+ARG crs_version
+FROM ubuntu:24.04
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     clang libclang-rt-dev python3 python3-pip ca-certificates curl git rsync \

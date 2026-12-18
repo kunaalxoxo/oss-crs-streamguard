@@ -15,7 +15,7 @@ Designed for [OSS-CRS](https://github.com/ossf/oss-crs) (`bug-finding` + `bug-fi
 - `streamguard/ast_leak_check.py`: `tree-sitter-c` AST analyzer detecting newly introduced early-return heap leaks (tracking wrapper allocators, `NULL` guards, cleanup calls, and ownership escapes).
 - `streamguard/verifier.py`: 3-stage deterministic patch verifier (AST diff leak check -> ASan+LSan+UBSan chunked/abort replay -> differential chunk equivalence).
 - `streamguard/bench_real.py`: Reproducible benchmark across pinned `libexpat` (`2.4.8`/`2.4.9`), `hiredis` (`1.0.0`/`1.0.2`), and `picohttpparser`.
-- `oss-crs/`: `CRSConfig`-validated manifest (`oss-crs/crs.yaml`), `build.hcl`, Dockerfiles, and `libCRS` runner.
+- `oss-crs/`: `CRSConfig`-validated manifest (`oss-crs/crs.yaml`), Dockerfiles, and `libCRS` runner.
 
 ## Quick Verification
 

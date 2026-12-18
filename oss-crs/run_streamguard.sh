@@ -14,6 +14,14 @@ libCRS register-submit-dir patch /work/output/patches --log /work/logs/submit_pa
 python3 -m streamguard.ast_leak_check /work/src --json > /work/output/reports/ast_leak_scan.json || true
 libCRS submit report /work/output/reports/ast_leak_scan.json || true
 
+if [ -n "${OSS_CRS_TARGET_HARNESS:-}" ] && [ -x "/work/build/${OSS_CRS_TARGET_HARNESS}" ]; then
+  mkdir -p /work/corpus
+  "/work/build/${OSS_CRS_TARGET_HARNESS}" -max_total_time=15 -artifact_prefix=/work/output/povs/ /work/corpus >/work/logs/fuzzer.log 2>&1 || true
+  for f in /work/output/povs/*; do
+    [ -f "$f" ] && libCRS submit pov "$f" || true
+  done
+fi
+
 if compgen -G "/work/fetch/patches/*.diff" > /dev/null; then
   for patch in /work/fetch/patches/*.diff; do
     base="$(basename "$patch" .diff)"

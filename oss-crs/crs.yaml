@@ -5,9 +5,6 @@ type:
 version: "0.1.0"
 docker_registry: "local"
 
-prepare_phase:
-  hcl: oss-crs/build.hcl
-
 target_build_phase:
   - name: asan-build
     dockerfile: oss-crs/builder.Dockerfile
