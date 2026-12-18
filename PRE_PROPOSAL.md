@@ -1,60 +1,28 @@
 Hi @azchin, I am Kunaal Lala (`kunaalxoxo`), a 3rd-year B.Sc. CS (Data Science & ML) student at NIAT x BITS Pilani applying for the OSS-CRS LFX Winter 2027 project.
 
-**TL;DR & Ask:** I built a working CRS prototype (`crs-streamguard`), ran it end-to-end through the `oss-crs` CLI (`prepare` -> `build-target` -> `run` -> `artifacts`) on `mock-c-project`, audited its static leak checker over `5,545` real C functions (`7` OSS-Fuzz repos), and ran an equal-budget generic-corpus `libFuzzer` test across pinned releases of `libexpat`, `hiredis`, and `nghttp2`. Cold generic-corpus testing showed unconditional chunking costs `7%-24%` edge coverage vs one-shot `libFuzzer`, so I want feedback on scoping `crs-streamguard` as a **deterministic `bug-fixing` patch verifier + post-`crs-libfuzzer` seed-schedule amplifier** across **3 core targets (`libexpat`, `hiredis`, `nghttp2`)**.
+**TL;DR & Ask:** I built a working `oss-crs` CRS prototype (`crs-streamguard`) focused on catching **"plausible-wrong" AI patches on incremental C parsers** (chunk-blind guards, early-return heap leaks, and valid-stream over-rejection). I ran it end-to-end through the `oss-crs` CLI (`prepare` -> `build-target` -> `run` -> `artifacts`), audited its AST leak checker across `5,545` real C functions (`7` OSS-Fuzz repos) + `4` release diffs, and ran a `5`-seed generic-corpus comparison showing that **unconditional chunking, as implemented, hurts cold coverage** (`-8.7%` to `-63.4%`, `0` extra crashes on corpus replay). Because of those numbers, I propose scoping `crs-streamguard` primarily as a **deterministic `bug-fixing` patch verifier** (`libexpat`, `hiredis`, `nghttp2`), with seed amplification demoted to stretch.
 
 ### Questions for `@azchin`
 
-1. Given our `20s` equal-budget result where unconditional chunk-splitting reduced edge coverage (`-7%` on `libexpat`, `-24%` on `nghttp2`), should `crs-streamguard` focus primarily as a **`bug-fixing` patch verifier** (paired with `crs-claude-code` / `crs-vincent` using `libCRS apply-patch-build` / `apply-patch-test`) plus a **`FETCH_DIR/seeds` schedule amplifier** downstream of `crs-libfuzzer`, rather than competing as a standalone high-throughput fuzzer?
-2. Should non-crashing differential divergences (`oneshot != chunked`) and AST early-return leak diagnostics be submitted via `libCRS submit report` (as tested here) or as SARIF `bug-candidate` records (`#310`)?
-3. Are **`libexpat`, `hiredis`, and `nghttp2`** a good 3-target core for the 12-week baseline evaluation, or would you swap any of them for another C target in OSS-CRS?
+1. Given our `5`-seed measurement showing unconditional chunking hurts cold fuzzing coverage (`-8.7%` to `-63.4%`), should `crs-streamguard` be scoped strictly as a **`bug-fixing` patch verifier** paired with `crs-claude-code` / `crs-vincent` (via `libCRS apply-patch-build` / `apply-patch-test`), keeping seed-schedule replay only as a stretch goal?
+2. Should differential chunk divergences (`oneshot != chunked`) and AST early-return leak diagnostics be submitted via `libCRS submit report` (as tested here) or as SARIF `bug-candidate` records (`#310`)?
+3. Are **`libexpat`, `hiredis`, and `nghttp2`** a good 3-target core for the 12-week baseline evaluation?
+4. **Are LLM API credits / LiteLLM proxy keys provided for the LFX term** so I can run the `crs-claude-code` and `crs-vincent` baselines in Weeks 1-2?
+5. **Could I get access to the 630-patch dataset** to evaluate AST leak precision and chunk/differential rejection on real AI-generated patches instead of synthetic controls?
 
 ---
 
-### Prototype & Empirical Measurements
+### Prototype, OSS-CRS Runs & Upstream Contributions
 
 Prototype repository: https://github.com/kunaalxoxo/oss-crs-streamguard
 
-#### 1. End-to-End `oss-crs` CLI Verification (`mock-c-project`)
-Tested in WSL2 Ubuntu against Docker Desktop (`docker-desktop`, `cgroupfs`, `12 CPUs`, `7.4 GiB` RAM):
-- `oss-crs prepare --compose-file example/compose.yaml`: built `oss-crs-infra`, `mcp-servers`, and `crs-streamguard` (`ubuntu:24.04`, Clang `18.1.3`, Python `3.12.3`, `libCRS 0.1.0`, `tree-sitter-c 0.24.2`).
-- `oss-crs build-target --fuzz-proj-path .../mock-c-project`: compiled `mock-c` via `builder.Dockerfile` (`base-builder:v1.3.0`) and built `oss-crs-runner:crs-streamguard-streamguard-252ae9f25540`.
-- `oss-crs run --target-harness fuzz_parse_buffer`: ran `crs-streamguard`, `oss-crs-exchange`, `builder-sidecar`, and `runner-sidecar`; scanned `/work/src`, executed `/work/build/fuzz_parse_buffer`, triggered a `LeakSanitizer` PoV (`1 byte` leak), and delivered both `reports/ast_leak_scan.tar.gz` (`883 B`) and PoV `ae2219b53716336c3bb26f8a5ff693c0` (`8 B`) into `EXCHANGE_DIR`.
-- `oss-crs artifacts --json`: resolved submitted `report` and `pov` paths cleanly (`docker run --rm crs-streamguard:latest pytest /opt/streamguard/tests -v`: `7 passed`).
+#### 1. Patch-Verification Gate (`streamguard/bench_real.py`, **author-constructed, n=8**)
+Naive single-PoV gating accepted `5/5` flawed variants (`100%` false-accept); StreamGuard's 3-stage deterministic gate (AST diff leak scan + ASan/LSan/UBSan chunk/abort schedules + differential chunk equivalence) rejected `5/5` flawed variants and accepted `3/3` clean fixes in `0.133s-0.415s` per candidate (`ubuntu:24.04`, Clang `18.1.3`, zero LLM calls).
 
-*(Real `oss-crs` integration issues found and fixed during testing: `mock-c`'s Ubuntu 20.04 `focal` base image lacked `libclang-rt-dev` and Python >= 3.10, fixed by building the runner `FROM ubuntu:24.04` like `builder-sidecar-lite`; and `libCRS register-submit-dir` batches every `10s`, fixed in `run_streamguard.sh` by explicitly calling `libCRS submit pov` on generated artifacts before container exit.)*
+*(Provenance caveat: 5 of these 8 candidates are author-constructed defect controls; `expat_2.4.8`, `expat_2.4.9_upstream_fix`, and `hiredis_1.0.2_early_return_leak` correspond to upstream releases, not yet patches emitted by `crs-claude-code` / `crs-vincent`.)*
 
-#### 2. Equal-Budget (`20s`) Generic-Corpus Fuzzing Comparison & Lifecycle Blind-Spot Demo
-To avoid hindsight-only claims, I ran equal `20s` `-max_total_time=20` generic-corpus `libFuzzer` comparisons (`-fsanitize=fuzzer,address,undefined`, minimal syntax seeds for `expat`/`hiredis` and upstream `nghttp2/fuzz/corpus` for HTTP/2) on one-shot harnesses (`xml_parse_fuzzer.c` / `fuzz_target.cc` style) vs `streamguard_chunk.h`:
-
-| Target & Pinned Version (Generic Seeds, 20s Budget) | Harness | Executions | Edge `cov` | Outcome |
-|---|---|---:|---:|---|
-| `libexpat 2.4.3` (CVE-2022-23990, 3 minimal XML seeds) | One-shot | `877,379` | `5,285` | 0 crashes (`21.1s`) |
-| `libexpat 2.4.3` | StreamGuard chunk | `897,779` | `4,901` | 0 crashes (`21.1s`) |
-| `libexpat 2.4.8` (CVE-2022-40674, 3 minimal XML seeds) | One-shot | `1,281,144` | `5,495` | 0 crashes (`21.1s`) |
-| `libexpat 2.4.8` | StreamGuard chunk | `871,977` | `5,044` | 0 crashes (`21.1s`) |
-| `hiredis 1.0.0` (4 minimal RESP seeds) | One-shot | crash at `3.44s` | `953` | Assert `createBoolObject` (`hiredis.c:279`) |
-| `hiredis 1.0.0` | StreamGuard chunk | crash at `6.37s` | `939` | Assert `createBoolObject` (`hiredis.c:279`) |
-| `nghttp2 1.54.0` (CVE-2023-35945, upstream `fuzz/corpus`) | One-shot (`fuzz_target.cc`) | `265,869` | `4,750` | 0 crashes (`21.1s`) |
-| `nghttp2 1.54.0` | StreamGuard chunk | `735,034` | `3,612` | 0 crashes (`21.1s`) |
-
-**Honest takeaway:** Neither harness hit the `expat` or `nghttp2` CVEs from cold generic seeds in `20s`, and unconditional per-input chunk-splitting cost `7%-24%` edge coverage vs one-shot fuzzing. Separately, to demonstrate the **API lifecycle blind spot** (`CVE-2022-40674`), feeding a constructed 4 KB entity+comment seed (`seed_entity_4k.bin`) for `5s` produced `0` crashes in `160,145` one-shot runs inside Docker (`Clang 18.1.3`) vs an immediate UAF on run `0` (`sg_crash-fae3e64d...`; `doContent` `xmlparse.c:3020` in WSL2 Clang `21.1.8`) when chunked + `XML_StopParser(XML_TRUE)` / `XML_ResumeParser` were enabled (cleanly fixed on `libexpat 2.4.9`, `0 ms`). That directly motivates using StreamGuard to amplify `crs-libfuzzer` seeds rather than replacing one-shot fuzzers on cold throughput.
-
-#### 3. AST Early-Return Leak Check: False-Positive Audit Across `5,545` Functions (`7` OSS-Fuzz Projects)
-Ran `streamguard/ast_leak_check.py` over production `.c` sources across 7 pinned C projects (`329` `.c` files, `5,545` functions, `4.41s` total):
-
-| Project (Version) | `.c` Files | Functions | Raw Findings | Flagged Functions | Rate (%) | Audited Notes (TP / FP) |
-|---|---:|---:|---:|---:|---:|---|
-| `libexpat` (`2.4.9`) | `5` | `303` | `0` | `0` | `0.00%` | 0 FP |
-| `hiredis` (`1.0.2`) | `20` | `272` | `3` | `3` | `1.10%` | **2 TP** (`hiredis.c:177` + `829` `FIXME` leak), **1 FP** (file-scope global `ssl.c:152`) |
-| `picohttpparser` (`master`) | `2` | `15` | `0` | `0` | `0.00%` | 0 FP |
-| `nghttp2` (`1.64.0`) | `26` | `680` | `1` | `1` | `0.15%` | **1 FP** (`nghttp2_queue_push:62`, `if/else` branch escape) |
-| `c-ares` (`1.34.4`) | `91` | `1,020` | `0` | `0` | `0.00%` | 0 FP |
-| `zlib` (`1.3.1`) | `15` | `165` | `0` | `0` | `0.00%` | 0 FP |
-| `curl` (`8.11.1`) | `170` | `3,090` | `56` | `48` | `1.55%` | Dominated by `out:` labeled-cleanup fallthrough, `Curl_safefree` naming, chained `field = var = alloc()`, container ownership transfer |
-| **Total** | **`329`** | **`5,545`** | **`60`** | **`52`** | **`0.94%`** | Standalone FP high on `curl`; **0 new FPs in diff-regression mode** (`hiredis 1.0.0 -> 1.0.2` flags only `177`, `expat 2.4.8 -> 2.4.9` flags `0`) |
-
-#### 4. Patch-Verification Gate (`streamguard/bench_real.py`, **author-constructed, n=8**)
-Evaluated in `crs-streamguard:latest` (Clang `18.1.3`) across 3 targets (`libexpat`, `hiredis`, `picohttpparser`). **Note:** 5 of these 8 candidates are author-constructed defect variants modeling realistic chunk/leak failures (`expat_2.4.8` unpatched, `expat_2.4.9` upstream fix, and `hiredis_1.0.2` early-return leak are upstream code; the remaining variants are synthetic controls, not yet drawn from `crs-claude-code` / `crs-vincent` runs).
+<details>
+<summary>Benchmark table: 8 candidates across libexpat, hiredis, and picohttpparser (author-constructed, n=8)</summary>
 
 | Candidate (`author-constructed, n=8`) | Naive PoV Gate | Stage 1 (AST new leaks) | Stage 2 (Sanitizers) | Stage 3 (Chunk Equiv) | StreamGuard Verdict | Time (s) |
 |---|---:|---:|---:|---:|---|---:|
@@ -67,18 +35,69 @@ Evaluated in `crs-streamguard:latest` (Clang `18.1.3`) across 3 targets (`libexp
 | `pico_flawed_early_return_leak` | accept | **1** | FAIL (`chunked_bad`) | pass | **REJECT** | 0.375 |
 | `pico_upstream_clean` | accept | 0 | pass | pass | **ACCEPT** | 0.394 |
 
+</details>
+
+#### 2. End-to-End `oss-crs` CLI Run (`mock-c-project`) & Upstream Bugs Filed
+Tested in WSL2 Ubuntu with Docker Desktop (`docker-desktop`, `cgroupfs`, `12` CPUs, `7.4 GiB` RAM):
+- Ran `oss-crs prepare`, `oss-crs build-target` (`mock-c-project`), `oss-crs run --target-harness fuzz_parse_buffer`, and `oss-crs artifacts --json`.
+- `crs-streamguard` executed `/work/build/fuzz_parse_buffer`, triggered a `LeakSanitizer` PoV (`1 byte` leak), and delivered both `reports/ast_leak_scan.tar.gz` (`883 B`) and `povs/ae2219b53716336c3bb26f8a5ff693c0` (`8 B`) through `oss-crs-exchange` (`docker run --rm crs-streamguard:latest pytest /opt/streamguard/tests -v`: `7 passed`).
+
+**Two upstream `ossf/oss-crs` contributions from this run:**
+1. **#730:** `libCRS/install.sh` (`--all` / `--python`) fails PEP 668 `EXTERNALLY-MANAGED` on `ubuntu:24.04` (`uv pip install --system` lacks `--break-system-packages`), and `focal`-based targets (`mock-c-project` / `base-builder:v1.3.0`) lack `libclang-rt-dev` when following `docs/crs-development-guide.md` (`FROM ${target_base_image}`).
+2. **#731 / PR #732:** `libCRS register-submit-dir` drops queued artifacts on `SIGTERM` or exit within `batch_time=10`; PR #732 adds a `SIGTERM` handler and forced shutdown flush in `SubmitHelper`, verified with `33/33` passing `libCRS/tests`.
+
+#### 3. AST Early-Return Leak Check: Audited Precision Across `5,545` Functions & `4` Release Diffs
+- Across 6 smaller C parsers (`2,455` funcs): `4` flags audited to **2 TP / 2 FP** (`50%` precision; `0` flags on `libexpat`, `picohttpparser`, `c-ares`, `zlib`).
+- Across `curl 8.11.1` (`3,090` funcs, `56` flags): random `n=20` sample audited to **2 TP / 18 FP (`10.0%` standalone precision)**, where both TPs are real unfreed `malloc` early returns in `vtls/rustls.c:614, 634`.
+- In **diff-regression mode** (`4` real release pairs): **`1 TP / 0 new FPs`**, confirming standalone heuristics are too noisy globally and motivating diff-only Stage 1 gating + Week 5 FP fixes.
+
+<details>
+<summary>AST precision table: 7 OSS-Fuzz codebases (329 files, 5,545 functions) and 4 release diffs</summary>
+
+| Scope Audited | `.c` Files | Functions | Flagged | Audited Sample & Precision |
+|---|---:|---:|---:|---|
+| 6 smaller parsers (`libexpat 2.4.9`, `hiredis 1.0.2`, `picohttpparser`, `nghttp2 1.64.0`, `c-ares 1.34.4`, `zlib 1.3.1`) | `159` | `2,455` | `4` (`4` funcs, `0.16%`) | All 4 audited: **2 TP** (`hiredis.c:177` CVE-2021-32765 fix leak + `hiredis.c:829` upstream `FIXME` leak), **2 FP** (file-scope static `ssl.c:152`; `nghttp2_queue_push:62` `if/else` escape). **`0` flags** on `expat`, `pico`, `c-ares`, `zlib`. |
+| `curl 8.11.1` (`lib/*.c`) | `170` | `3,090` | `56` (`48` funcs, `1.55%`) | Random sample (`n=20`, `random.Random(42)`): **2 TP / 18 FP (`10.0%` standalone precision)**. Both TPs are real unfreed `malloc` early returns (`vtls/rustls.c:614, 634`); FPs split across `out:`/`Curl_safefree` cleanup (`9/18`), helper ownership transfers (`6/18`), null-check parity (`2/18`), and chained field assignment (`1/18`). |
+| Diff regression across `4` real release pairs (`expat 2.4.3->2.4.8`, `2.4.8->2.4.9`, `hiredis 1.0.0->1.0.2`, `nghttp2 1.54.0->1.64.0`) | - | - | `1` | **1 TP** (`hiredis.c:177` introduced in `1.0.2`), **0 new FPs** across all 4 release transitions. |
+
+</details>
+
+#### 4. `5`-Seed Equal-Budget (`20s`) Generic-Corpus `libFuzzer` Comparison & Corpus Replay
+Across `5` seeds (`-seed=1..5`, `20s`/run) with cold generic seeds (`expat`, `hiredis`) and upstream `nghttp2/fuzz/corpus`, **unconditional chunking, as implemented, hurts cold coverage** (`-8.7%` to `-63.4%` with non-overlapping ranges on `expat`/`nghttp2`), and `-runs=0` replay of each target's combined 5-seed one-shot corpus (`14,725` / `14,767` / `3,042` inputs) through `streamguard_chunk` found `0` extra crashes (`-1,611` to `-3,784` edges). On `hiredis 1.0.0`, chunking crashed `5/5` (`mean=5.60s` `[0.49-16.52s]`) vs one-shot `4/5` (`mean=0.93s` `[0.17-1.78s]`, `1` miss at `20s`). Separately, a targeted `5s` lifecycle demo on `libexpat 2.4.8` (`CVE-2022-40674`, constructed 4 KB entity+comment seed) triggered UAF on run `0` (`XML_StopParser`/`XML_ResumeParser`) vs `0/160,145` one-shot runs (clean in `0 ms` on `2.4.9`), confirming its role as a verifier oracle rather than a cold fuzzer.
+
+<details>
+<summary>5-seed fuzzing and corpus replay table: expat 2.4.3, expat 2.4.8, hiredis 1.0.0, nghttp2 1.54.0</summary>
+
+| Target (`n=5` seeds, `20s`/run) | Harness | Mean `cov` `[min-max]` | Mean Runs | Crashes | Replay of 5-seed One-Shot Corpus (`-runs=0`) |
+|---|---|---:|---:|---:|---|
+| `libexpat 2.4.3` (CVE-2022-23990) | One-shot | `5,331` `[5,220-5,507]` | `915,649` | `0/5` | `5,769` edges (`14,725` inputs) |
+| `libexpat 2.4.3` | StreamGuard chunk | `4,800` `[4,694-4,852]` (`-10.0%`) | `912,751` | `0/5` | `4,158` edges, `0` crashes |
+| `libexpat 2.4.8` (CVE-2022-40674) | One-shot | `5,537` `[5,433-5,650]` | `915,178` | `0/5` | `5,948` edges (`14,767` inputs) |
+| `libexpat 2.4.8` | StreamGuard chunk | `5,057` `[4,947-5,249]` (`-8.7%`) | `929,540` | `0/5` | `4,226` edges, `0` crashes |
+| `hiredis 1.0.0` (RESP feeds) | One-shot | `838` `[738-886]` | `4,787` | `4/5` (`0.93s` `[0.17-1.78s]`, `1` miss at `20s`) | `3` OOM (`rc=71`), `1` assert (`rc=77`) |
+| `hiredis 1.0.0` | StreamGuard chunk | `936` `[858-1,013]` | `stopped` | `5/5` (`5.60s` `[0.49-16.52s]`) | `4` assert (`hiredis.c:279`), `1` OOM (`rc=71`) |
+| `nghttp2 1.54.0` (CVE-2023-35945) | One-shot (`fuzz_target.cc`) | `4,722` `[4,696-4,749]` | `186,219` | `0/5` | `4,775` edges (`3,042` inputs) |
+| `nghttp2 1.54.0` | StreamGuard chunk | `1,729` `[1,167-3,741]` (`-63.4%`) | `753,850` | `0/5` | `991` edges, `0` crashes |
+
+</details>
+
 ---
 
-### Tightened Scope & 12-Week Plan
+### Tightened Scope, Schedule & Limits
 
-**Core targets (3):** `libexpat` (XML suspend/resume + buffer refill), `hiredis` (RESP framing + array/bulk allocation paths), `nghttp2` (HTTP/2 frame boundaries + `RST_STREAM`/`GOAWAY` state cleanup).
-**Stretch targets (if ahead of schedule):** `picohttpparser`/`h2o`, `c-ares`, `curl`, `pgmoneta`-style wire/WAL boundary patterns.
+**Core targets (3):** `libexpat` (XML suspend/resume + buffer refill), `hiredis` (RESP framing + allocation error cleanup), `nghttp2` (HTTP/2 frame boundaries + `RST_STREAM`/`GOAWAY` state cleanup).
+**Stretch goals:** `picohttpparser`, `c-ares`, `curl`, and optional decoupled post-`crs-libfuzzer` seed-schedule amplification.
 
-- **Weeks 1-2 (Foundation & Baseline):** Run `crs-libfuzzer`, `crs-claude-code`, and `crs-vincent` via `oss-crs` on pinned CVEs across `libexpat`, `hiredis`, and `nghttp2` to build a real un-curated AI-patch + corpus dataset.
-- **Weeks 3-4 (Lifecycle Harness & Seed Amplifier):** Build `tree-sitter-c` discovery of incremental feed/reset/suspend APIs and run `streamguard_chunk.h` as a `FETCH_DIR/seeds` replayer/amplifier downstream of `crs-libfuzzer` (auto-wrapping verified on `libexpat` and `hiredis` by Week 4).
-- **Weeks 5-6 (AST Checker & Verifier Integration):** Fix the 3 measured AST FP classes (`labeled` cleanup fallthroughs, chained `field = var = alloc()`, file-scope statics) and integrate the 3-stage deterministic patch verifier with `libCRS apply-patch-build` and `apply-patch-test` by Week 6.
-- **Weeks 7-8 (Multi-Schedule Differential & `nghttp2` Coverage):** Add `nghttp2` stateful frame-split + mid-stream abort LSan oracle (`CVE-2023-35945` class) and differential output equivalence to catch over-rejecting AI fixes.
-- **Weeks 9-10 (Controlled Benchmark):** Evaluate `crs-streamguard` vs unmodified `crs-libfuzzer` (plus `FETCH_DIR` seed amplification) and unmodified `crs-claude-code` / `crs-vincent` patches on held-out CVEs under equal CPU, time, and LLM budgets; report AST precision/recall on audited patches.
-- **Weeks 11-12 (Polish & Upstream Integration):** Finalize `oss-crs` registry manifests, multi-CRS compose examples (`bug-fixing-ensemble`), documentation, and upstream PR/report.
+- **Weeks 1-2 (Real AI Patch Baseline Dataset):** Run `crs-libfuzzer`, `crs-claude-code`, and `crs-vincent` via `oss-crs` on pinned CVEs across `libexpat`, `hiredis`, and `nghttp2` (and evaluate on the 630-patch dataset if available) to collect real un-curated AI patches.
+- **Weeks 3-4 (`expat` + `hiredis` Verifier Harness Auto-Wrapping):** Build `tree-sitter-c` discovery of incremental feed/reset/suspend entry points and compile `streamguard_chunk.h` verification harnesses automatically for `libexpat` and `hiredis`.
+- **Weeks 5-6 (AST Precision Fixes & `libCRS` Gate Integration):** Eliminate the 3 audited AST FP classes (`out:` fallthrough + `safefree` naming, ownership helpers, chained field assignments) and integrate the 3-stage deterministic gate with `libCRS apply-patch-build` and `apply-patch-test`.
+- **Weeks 7-8 (`nghttp2` Stateful Oracle & Differential Equivalence):** Add `nghttp2` stateful frame-split + mid-stream abort LSan oracle (`CVE-2023-35945` class) and differential output checking. **Explicit fallback:** if `nghttp2` stateful instrumentation slips, lock scope to `libexpat` and `hiredis` and defer `nghttp2` to stretch.
+- **Weeks 9-10 (Held-Out AI-Patch Evaluation):** Evaluate `crs-streamguard` + `crs-claude-code`/`crs-vincent` vs unmodified `crs-claude-code`/`crs-vincent` under equal CPU/time/LLM budgets on held-out CVEs, reporting false-accept reduction, verifier false-reject rate, and AST precision/recall.
+- **Weeks 11-12 (Polish & Upstream Integration):** Finalize `oss-crs` registry manifests, `bug-fixing-ensemble` compose configs, docs, and upstream PR/report.
 
-*(AI disclosure: Antigravity helped organize the prototype, Docker/WSL2 test scripts, and write-up; I reviewed all code and verified all `oss-crs` CLI runs, container builds, AST scans, and benchmarks in my session.)*
+### Skipped / Limits
+- No LLM-generated patches (`crs-claude-code` / `crs-vincent`) have been evaluated yet because no LLM API credits are configured; the current gate benchmark (`n=8`) is author-constructed.
+- `crs-libfuzzer` containers were not invoked via `oss-crs` against `expat`/`nghttp2`; the `n=5` generic-corpus baseline used local Clang `libFuzzer` harnesses modeled directly after upstream `xml_parse_fuzzer.c` and `fuzz_target.cc`.
+- Diff-mode AST noise (`1 TP / 0 new FP`) was measured across `4` upstream release transitions (`expat 2.4.3->2.4.8`, `2.4.8->2.4.9`, `hiredis 1.0.0->1.0.2`, `nghttp2 1.54.0->1.64.0`); `curl` release-to-release diff FP rate has not yet been measured.
+
+*(AI disclosure: Antigravity helped organize the prototype, benchmark harnesses, Docker/WSL2 runs, and write-up; I reviewed all code and verified all `oss-crs` runs, AST audits, 5-seed benchmarks, and test suites in my session.)*
