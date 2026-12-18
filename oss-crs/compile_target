@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "[crs-streamguard] Compiling target project..."
+compile
+libCRS submit-build-output "$OUT" build
+libCRS submit-build-output "$SRC" src
+echo "[crs-streamguard] Build completed."

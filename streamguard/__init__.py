@@ -1,3 +1,3 @@
-"""crs-streamguard: Stream-boundary fuzzing and cleanup-complete patch verification."""
+"""crs-streamguard: Deterministic patch-verification CRS for incremental C parsers."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

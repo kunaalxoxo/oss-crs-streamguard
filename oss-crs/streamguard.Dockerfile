@@ -3,7 +3,7 @@ ARG crs_version
 FROM ubuntu:24.04
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    clang libclang-rt-dev python3 python3-pip ca-certificates curl git rsync \
+    clang libclang-rt-dev python3 python3-pip ca-certificates curl git patch rsync \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=libcrs . /opt/libCRS
