@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crs-streamguard"
+version = "0.1.0"
+description = "Stream-boundary fuzzing and cleanup-complete patch verification CRS for incremental C parsers"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "tree-sitter>=0.23.0",
+    "tree-sitter-c>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["streamguard*"]
+
+[tool.setuptools.package-data]
+"streamguard.c_harness" = ["*.h"]

@@ -1,0 +1,8 @@
+name: crs-streamguard
+description: "Stream-boundary fuzzing and cleanup-complete patch verification CRS for incremental C parsers"
+type:
+  - bug-finding
+  - bug-fixing
+source:
+  url: https://github.com/kunaalxoxo/oss-crs-streamguard.git
+  ref: main
