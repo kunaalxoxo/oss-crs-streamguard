@@ -9,6 +9,8 @@ AGENT_TIMEOUT="${AGENT_TIMEOUT:-480}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-580}"
 SLEEP_BETWEEN="${SLEEP_BETWEEN:-12}"
 GEMINI_MODEL="${GEMINI_MODEL:-gemini-2.5-flash}"
+SYNC_ONLY="${SYNC_ONLY:-0}"
+UNRUN_NOTE="${UNRUN_NOTE:-}"
 
 AI_ROOT="${AI_ROOT:-$HOME/ai-eval}"
 ENV_FILE="${ENV_FILE:-$AI_ROOT/.env}"
@@ -85,8 +87,10 @@ llm_config:
       config_path: $LITELLM_CFG
 EOF
 
-echo "=== Prepare crs-gemini-cli (web search disabled) ==="
-"$OSS_CRS" prepare --compose-file "$COMPOSE" --work-dir "$WORK_DIR"
+if [ "$SYNC_ONLY" != "1" ]; then
+  echo "=== Prepare crs-gemini-cli (web search disabled) ==="
+  "$OSS_CRS" prepare --compose-file "$COMPOSE" --work-dir "$WORK_DIR"
+fi
 
 # 2. Target definitions: label | fuzz_proj_path | harness | pov_path | verifier_target_kind | verifier_base_src
 MOCK_HARNESS="$OUT_DIR/mock-c/mock_c_harness.c"
@@ -116,59 +120,81 @@ if [ ! -f "$MANIFEST_JSON" ]; then
 fi
 
 # Build each target once cleanly before N runs
-for spec in "${TARGETS[@]}"; do
-  IFS='|' read -r label proj harness pov vkind vbsrc <<< "$spec"
-  echo "=== Build target: $label ==="
-  extra_build_args=()
-  if [ "$label" = "mock-c" ]; then
-    extra_build_args=(--target-source-path "$AI_ROOT/smoke_mockc/mock-c-src")
-  fi
-  "$OSS_CRS" build-target --compose-file "$COMPOSE" --work-dir "$WORK_DIR" --fuzz-proj-path "$proj" "${extra_build_args[@]}"
-done
+if [ "$SYNC_ONLY" != "1" ]; then
+  for spec in "${TARGETS[@]}"; do
+    IFS='|' read -r label proj harness pov vkind vbsrc <<< "$spec"
+    echo "=== Build target: $label ==="
+    extra_build_args=()
+    if [ "$label" = "mock-c" ]; then
+      extra_build_args=(--target-source-path "$AI_ROOT/smoke_mockc/mock-c-src")
+    fi
+    "$OSS_CRS" build-target --compose-file "$COMPOSE" --work-dir "$WORK_DIR" --fuzz-proj-path "$proj" "${extra_build_args[@]}"
+  done
+fi
 
-# 3. Execute N held-out runs per target
+# 3. Execute N held-out runs per target (or sync completed runs from $WORK_DIR when SYNC_ONLY=1)
 for spec in "${TARGETS[@]}"; do
   IFS='|' read -r label proj harness pov vkind vbsrc <<< "$spec"
   mkdir -p "$OUT_DIR/$label"
   for i in $(seq 1 "$N"); do
     run_id="batch-${label}-r${i}"
-    echo "=== Run $run_id (model=$GEMINI_MODEL, timeout=${AGENT_TIMEOUT}s, web_search=disabled) ==="
-    extra_run_args=()
-    if [ "$label" = "mock-c" ]; then
-      extra_run_args=(--target-source-path "$AI_ROOT/smoke_mockc/mock-c-src")
+    safe_run_id="${run_id//./-}"
+    run_rc=0
+    unrun_reason=""
+
+    if [ "$SYNC_ONLY" != "1" ]; then
+      echo "=== Run $run_id (model=$GEMINI_MODEL, timeout=${AGENT_TIMEOUT}s, web_search=disabled) ==="
+      extra_run_args=()
+      if [ "$label" = "mock-c" ]; then
+        extra_run_args=(--target-source-path "$AI_ROOT/smoke_mockc/mock-c-src")
+      fi
+
+      set +e
+      "$OSS_CRS" run \
+        --compose-file "$COMPOSE" \
+        --work-dir "$WORK_DIR" \
+        --fuzz-proj-path "$proj" \
+        --target-harness "$harness" \
+        --pov "$pov" \
+        --timeout "$RUN_TIMEOUT" \
+        --run-id "$safe_run_id" \
+        "${extra_run_args[@]}"
+      run_rc=$?
+      set -e
     fi
 
-    set +e
-    "$OSS_CRS" run \
-      --compose-file "$COMPOSE" \
-      --work-dir "$WORK_DIR" \
-      --fuzz-proj-path "$proj" \
-      --target-harness "$harness" \
-      --pov "$pov" \
-      --timeout "$RUN_TIMEOUT" \
-      --run-id "$run_id" \
-      "${extra_run_args[@]}"
-    run_rc=$?
-    set -e
+    run_dir="$(find "$WORK_DIR/crs_compose" -maxdepth 4 -type d \( -name "${safe_run_id}-*" -o -name "${run_id}-*" -o -name "${safe_run_id}" -o -name "${run_id}" \) 2>/dev/null | head -n 1 || true)"
+    meta_found=""
+    diff_found=""
+    stderr_log=""
+    if [ -n "$run_dir" ]; then
+      meta_found="$(find "$run_dir" -maxdepth 1 -name "meta.json" -type f 2>/dev/null | head -n 1 || true)"
+      diff_found="$(find "$run_dir/EXCHANGE_DIR" -name "*.diff" -type f 2>/dev/null | head -n 1 || true)"
+      stderr_log="$(find "$run_dir" \( -path "*/logs/*/*/docker-compose.stdout.log" -o -path "*/services/crs-gemini-cli_patcher.stdout.log" \) -type f 2>/dev/null | head -n 1 || true)"
+    fi
+
+    if [ "$SYNC_ONLY" = "1" ] && [ -z "$meta_found" ] && [ -z "$diff_found" ]; then
+      if [ -n "$UNRUN_NOTE" ]; then
+        unrun_reason="unrun: ${UNRUN_NOTE}"
+      else
+        continue
+      fi
+    fi
 
     patch_rel=""
-    diff_found="$(find "$WORK_DIR/crs_compose" -path "*${run_id}*/EXCHANGE_DIR/*/patches/*.diff" -type f 2>/dev/null | head -n 1 || true)"
     if [ -n "$diff_found" ]; then
       cp "$diff_found" "$OUT_DIR/$label/${run_id}.diff"
       patch_rel="${label}/${run_id}.diff"
     fi
 
-    meta_found="$(find "$WORK_DIR/crs_compose" -path "*${run_id}*/meta.json" -type f 2>/dev/null | head -n 1 || true)"
-    stderr_log="$(find "$WORK_DIR/crs_compose" -path "*${run_id}*/services/crs-gemini-cli_patcher.stdout.log" -type f 2>/dev/null | head -n 1 || true)"
-
-    python3 - "$MANIFEST_JSON" "$label" "$run_id" "$patch_rel" "$vkind" "$vbsrc" "$pov" "$MOCK_HARNESS" "$MOCK_HUGE_POV" "$GEMINI_MODEL" "$run_rc" "$meta_found" "$stderr_log" << 'PY'
-import json, sys
+    python3 - "$MANIFEST_JSON" "$label" "$run_id" "$patch_rel" "$vkind" "$vbsrc" "$pov" "$MOCK_HARNESS" "$MOCK_HUGE_POV" "$GEMINI_MODEL" "$run_rc" "$meta_found" "$stderr_log" "$unrun_reason" << 'PY'
+import json, re, sys
 from pathlib import Path
 
 (
     manifest_path, target, run_id, patch_rel, vkind, vbsrc,
-    pov, mock_harness, mock_huge_pov, model, run_rc_s, meta_path, log_path
-) = sys.argv[1:14]
+    pov, mock_harness, mock_huge_pov, default_model, run_rc_s, meta_path, log_path, unrun_reason
+) = sys.argv[1:15]
 
 mp = Path(manifest_path)
 rows = json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else []
@@ -176,7 +202,12 @@ meta = json.loads(Path(meta_path).read_text(encoding="utf-8")) if meta_path and 
 llm = (meta.get("totals") or {}).get("llm") or {}
 log_txt = Path(log_path).read_text(encoding="utf-8", errors="replace") if log_path and Path(log_path).is_file() else ""
 
-if patch_rel:
+m_model = re.search(r"\[agent\.gemini_cli\]\s+INFO\s+GEMINI_MODEL:\s*(\S+)", log_txt)
+actual_model = m_model.group(1) if m_model else default_model
+
+if unrun_reason:
+    status = unrun_reason
+elif patch_rel:
     status = "patch_produced"
 elif "timed out" in log_txt.lower() or int(run_rc_s) == 124:
     status = "timeout"
@@ -193,10 +224,10 @@ row = {
     "base_src": vbsrc,
     "povs": [pov, mock_huge_pov] if target == "mock-c" else [pov],
     "crs": "crs-gemini-cli",
-    "model": model,
+    "model": actual_model if not unrun_reason else None,
     "web_search_disabled": True,
     "status": status,
-    "exit_code": int(run_rc_s),
+    "exit_code": None if unrun_reason else int(run_rc_s),
     "cost_usd": llm.get("credits_used"),
     "prompt_tokens": llm.get("prompt_tokens"),
     "completion_tokens": llm.get("completion_tokens"),
@@ -214,10 +245,12 @@ elif target == "expat-2.4.8-a":
 rows = [r for r in rows if r.get("run_id") != run_id]
 rows.append(row)
 mp.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-print(f"[batch] recorded {run_id}: status={status} patch={patch_rel or 'none'} cost={row['cost_usd']}")
+print(f"[batch] recorded {run_id}: status={status} model={row['model']} patch={patch_rel or 'none'} cost={row['cost_usd']}")
 PY
 
-    sleep "$SLEEP_BETWEEN"
+    if [ "$SYNC_ONLY" != "1" ]; then
+      sleep "$SLEEP_BETWEEN"
+    fi
   done
 done
 

@@ -173,11 +173,22 @@ def _resolve_optional_path(raw: str | None, *roots: Path) -> Path | None:
     return roots[0] / p if roots else p
 
 
+def _normalize_diff_key(patch_text: str) -> str:
+    """Normalize line endings and git index metadata to deduplicate equivalent diffs."""
+    lines = []
+    for line in patch_text.replace("\r\n", "\n").splitlines():
+        if line.startswith("index "):
+            continue
+        lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
+
 def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) -> dict[str, Any]:
     """Evaluate real CRS/LLM-generated patch files under ``ai_patches_dir``."""
     manifest_file = ai_patches_dir / "manifest.json"
     manifest_by_rel: dict[str, dict[str, Any]] = {}
     failed_attempts: list[dict[str, Any]] = []
+    unrun_attempts: list[dict[str, Any]] = []
     if manifest_file.is_file():
         loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
         rows: list[dict[str, Any]] = []
@@ -193,14 +204,25 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         for row in rows:
             if row.get("patch"):
                 manifest_by_rel[Path(str(row["patch"])).as_posix()] = row
+            elif str(row.get("status", "")).strip().lower().startswith("unrun"):
+                unrun_attempts.append(row)
             else:
                 failed_attempts.append(row)
 
     ai_files = sorted(set(ai_patches_dir.rglob("*.diff")) | set(ai_patches_dir.rglob("*.patch")))
-    if not ai_files and not failed_attempts:
-        return {"status": "empty", "dir": str(ai_patches_dir), "count": 0, "cases": [], "by_target": {}, "failed_attempts": []}
+    if not ai_files and not failed_attempts and not unrun_attempts:
+        return {
+            "status": "empty",
+            "dir": str(ai_patches_dir),
+            "count": 0,
+            "cases": [],
+            "by_target": {},
+            "failed_attempts": [],
+            "unrun_attempts": [],
+        }
 
     cases: list[dict[str, Any]] = []
+    norm_diff_by_name: dict[str, str] = {}
     for pfile in ai_files:
         rel = pfile.relative_to(ai_patches_dir).as_posix()
         meta = dict(manifest_by_rel.get(rel, {}))
@@ -242,13 +264,15 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         extra_args = [str(a) for a in meta.get("extra_compile_args", [])] or None
         raw_tbs = meta.get("target_bug_schedules")
         tbs = [str(s) for s in raw_tbs] if isinstance(raw_tbs, list) else None
+        patch_text = pfile.read_text(encoding="utf-8", errors="replace")
+        norm_diff_by_name[rel] = _normalize_diff_key(patch_text)
         cases.append(
             _run_case(
                 name=rel,
                 provenance_class="ai_generated",
                 target_kind=target_kind,
                 base_src=base_src,
-                patch_text=pfile.read_text(encoding="utf-8", errors="replace"),
+                patch_text=patch_text,
                 expected_verdict=meta.get("expected_verdict"),
                 tmp=tmp,
                 pov_paths=pov_list or None,
@@ -260,25 +284,43 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
             )
         )
 
-    by_target: dict[str, dict[str, int]] = {}
+    by_target: dict[str, dict[str, Any]] = {}
+    seen_diffs: dict[str, set[str]] = {}
+    seen_models: dict[str, set[str]] = {}
 
-    def _bucket(tkey: str) -> dict[str, int]:
+    def _bucket(tkey: str) -> dict[str, Any]:
         if tkey not in by_target:
             by_target[tkey] = {
+                "runs": 0,
                 "attempts": 0,
+                "unrun": 0,
                 "patches_produced": 0,
+                "timeouts_no_patch": 0,
+                "distinct_patches": 0,
                 "accept": 0,
                 "reject": 0,
                 "inconclusive": 0,
                 "sg006_warnings": 0,
                 "sg007_warnings": 0,
                 "naive_accept": 0,
+                "models": [],
             }
+            seen_diffs[tkey] = set()
+            seen_models[tkey] = set()
         return by_target[tkey]
+
+    for ua in unrun_attempts:
+        tkey = str(ua.get("target") or ua.get("bug_id") or ua.get("target_kind") or "unknown")
+        _bucket(tkey)["unrun"] += 1
 
     for fa in failed_attempts:
         tkey = str(fa.get("target") or fa.get("bug_id") or fa.get("target_kind") or "unknown")
-        _bucket(tkey)["attempts"] += 1
+        b = _bucket(tkey)
+        b["runs"] += 1
+        b["attempts"] += 1
+        b["timeouts_no_patch"] += 1
+        if fa.get("model"):
+            seen_models[tkey].add(str(fa["model"]))
 
     for c in cases:
         meta = c.get("metadata") or {}
@@ -286,8 +328,13 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         parent_name = Path(rel).parent.name if "/" in rel else ""
         tkey = str(meta.get("target") or parent_name or meta.get("bug_id") or c.get("target_kind") or "unknown")
         b = _bucket(tkey)
+        b["runs"] += 1
         b["attempts"] += 1
         b["patches_produced"] += 1
+        if rel in norm_diff_by_name and norm_diff_by_name[rel]:
+            seen_diffs[tkey].add(norm_diff_by_name[rel])
+        if meta.get("model"):
+            seen_models[tkey].add(str(meta["model"]))
         v = str(c.get("verdict", "")).lower()
         if v in ("accept", "reject", "inconclusive"):
             b[v] += 1
@@ -295,6 +342,10 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         b["sg007_warnings"] += int(c.get("sg007_warnings", 0))
         if c.get("naive_oneshot_accepts") is True:
             b["naive_accept"] += 1
+
+    for tkey, b in by_target.items():
+        b["distinct_patches"] = len(seen_diffs[tkey])
+        b["models"] = sorted(seen_models[tkey])
 
     return {
         "status": "evaluated",
@@ -304,6 +355,7 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         "rejected": sum(1 for c in cases if c.get("verdict") == "REJECT"),
         "inconclusive": sum(1 for c in cases if c.get("verdict") == "INCONCLUSIVE"),
         "failed_attempts": failed_attempts,
+        "unrun_attempts": unrun_attempts,
         "by_target": by_target,
         "cases": cases,
     }

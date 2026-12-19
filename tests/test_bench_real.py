@@ -86,11 +86,53 @@ def test_ai_patches_dir_manifest_evaluates_custom_target(tmp_path: Path) -> None
     assert len(res["failed_attempts"]) == 1
     bt = res["by_target"]["custom-demo"]
     assert bt["attempts"] == 2
+    assert bt["runs"] == 2
     assert bt["patches_produced"] == 1
+    assert bt["timeouts_no_patch"] == 1
+    assert bt["distinct_patches"] == 1
+    assert bt["unrun"] == 0
+    assert bt["models"] == ["gemini-2.5-flash"]
     case = res["cases"][0]
     assert case["provenance_class"] == "ai_generated"
     assert case["metadata"]["crs"] == "crs-gemini-cli"
     assert case["verdict"] in ("ACCEPT", "INCONCLUSIVE")
+
+
+def test_ai_patches_dir_unrun_not_counted_as_failure_and_dedupes_diffs(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    old_c = "#include <stdlib.h>\nint parse_buf(const char *p, int n) {\n    if (n <= 0) return -1;\n    return p[0];\n}\n"
+    new_c = "#include <stdlib.h>\nint parse_buf(const char *p, int n) {\n    if (!p || n <= 0) return -1;\n    return p[0];\n}\n"
+    (src / "parser.c").write_text(old_c, encoding="utf-8")
+    harness = tmp_path / "harness.c"
+    harness.write_text('#include "parser.c"\nint main(void) { return 0; }\n', encoding="utf-8")
+
+    ai_dir = tmp_path / "ai_patches"
+    (ai_dir / "t1").mkdir(parents=True)
+    dtxt = _diff("parser.c", old_c, new_c)
+    (ai_dir / "t1" / "r1.diff").write_text(dtxt, encoding="utf-8")
+    (ai_dir / "t1" / "r2.diff").write_text(dtxt.replace("\n", "\r\n") + "\n", encoding="utf-8")
+    (ai_dir / "manifest.json").write_text(
+        json.dumps(
+            [
+                {"patch": "t1/r1.diff", "base_src": str(src), "target_kind": "custom", "harness_c": str(harness), "target": "t1", "model": "gemini-2.5-flash"},
+                {"patch": "t1/r2.diff", "base_src": str(src), "target_kind": "custom", "harness_c": str(harness), "target": "t1", "model": "gemini-2.5-flash"},
+                {"patch": None, "target": "t1", "run_id": "t1-r3", "status": "unrun: daily RPD quota exhausted", "model": None},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    res = _evaluate_ai_patches_dir(ai_dir, tmp_path, tmp_path / "work")
+    assert len(res["failed_attempts"]) == 0
+    assert len(res["unrun_attempts"]) == 1
+    bt = res["by_target"]["t1"]
+    assert bt["runs"] == 2
+    assert bt["patches_produced"] == 2
+    assert bt["distinct_patches"] == 1
+    assert bt["timeouts_no_patch"] == 0
+    assert bt["unrun"] == 1
+    assert bt["models"] == ["gemini-2.5-flash"]
 
 
 def test_run_benchmark_ai_dir_alias_on_sg_bench(tmp_path: Path) -> None:
