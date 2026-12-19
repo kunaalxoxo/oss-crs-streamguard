@@ -520,3 +520,86 @@ def test_allocation_growth_oracle_and_negative_controls(tmp_path: Path) -> None:
     r_good = verify_patch_local(base_src=repo, patch_path=good_diff, harness_c=harness, pov_paths=[small_pov, huge_pov])
     assert r_good.verdict == "ACCEPT", r_good.summary
     assert not any(d.get("rule_id") == "SG007" for d in r_good.diagnostics)
+
+
+def test_valid_inputs_v2_distinguishes_fixed_vs_leaking_vs_broken(tmp_path: Path) -> None:
+    import struct
+
+    base_mock = (
+        "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+        "#pragma clang optimize off\n"
+        "void parse_buffer_section(const uint8_t *data, size_t size) {\n"
+        "  if (size < 8) return;\n"
+        "  uint32_t buf_size = ((const uint32_t *)data)[0];\n"
+        "  uint32_t idx = ((const uint32_t *)data)[1];\n"
+        "  if (buf_size + 8 != size) return;\n"
+        "  uint8_t *buf = (uint8_t *)malloc(buf_size);\n"
+        "  memcpy(&buf[idx], &data[8], buf_size);\n"
+        "}\n"
+        "#pragma clang optimize on\n"
+    )
+    fixed_src = base_mock.replace(
+        "  uint8_t *buf = (uint8_t *)malloc(buf_size);\n  memcpy(&buf[idx], &data[8], buf_size);\n",
+        "  if (idx != 0) return;\n  uint8_t *buf = (uint8_t *)malloc(buf_size);\n  if (!buf) return;\n  memcpy(&buf[idx], &data[8], buf_size);\n  free(buf);\n",
+    )
+    leaky_r5_src = base_mock.replace(
+        "  uint8_t *buf = (uint8_t *)malloc(buf_size);\n  memcpy(&buf[idx], &data[8], buf_size);\n",
+        "  if (idx + buf_size < buf_size || idx + buf_size > buf_size) return;\n  uint8_t *buf = (uint8_t *)malloc(buf_size);\n  if (!buf) return;\n  memcpy(&buf[idx], &data[8], buf_size);\n",
+    )
+    broken_src = base_mock.replace(
+        "  uint8_t *buf = (uint8_t *)malloc(buf_size);\n  memcpy(&buf[idx], &data[8], buf_size);\n",
+        "  if (idx != 0) return;\n  abort();\n",
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "mock.c").write_text(base_mock, encoding="utf-8")
+    harness = tmp_path / "h.c"
+    harness.write_text(
+        '#include "mock.c"\n#include <stdio.h>\n'
+        "int main(int argc, char **argv) {\n"
+        "  if (argc < 2) return 1;\n"
+        '  FILE *f = fopen(argv[1], "rb"); uint8_t b[256]; size_t n = f ? fread(b, 1, sizeof(b), f) : 0;\n'
+        "  if (f) fclose(f); parse_buffer_section(b, n); return 0;\n}\n",
+        encoding="utf-8",
+    )
+    pov = tmp_path / "pov.blob"
+    pov.write_bytes(struct.pack("<II", 16, 16) + b"A" * 16)
+    v4 = tmp_path / "valid_bsz4.bin"
+    v4.write_bytes(struct.pack("<II", 4, 0) + b"ABCD")
+    v16 = tmp_path / "valid_bsz16.bin"
+    v16.write_bytes(struct.pack("<II", 16, 0) + b"0123456789ABCDEF")
+
+    r_fix = verify_patch_local(
+        base_src=repo,
+        patch_path=_make_diff("mock.c", base_mock, fixed_src, tmp_path / "fix.diff"),
+        harness_c=harness,
+        pov_paths=[pov],
+        valid_inputs=[v4, v16],
+    )
+    assert r_fix.verdict == "ACCEPT"
+    assert not any(d.get("rule_id") == "SG006" for d in r_fix.diagnostics)
+    assert any(
+        row.get("schedule") == "valid_valid_bsz4.bin" and row.get("baseline_fixed")
+        for row in r_fix.provenance["baseline_vs_patched"]
+    )
+
+    r_leak = verify_patch_local(
+        base_src=repo,
+        patch_path=_make_diff("mock.c", base_mock, leaky_r5_src, tmp_path / "r5.diff"),
+        harness_c=harness,
+        pov_paths=[pov],
+        valid_inputs=[v4, v16],
+    )
+    assert r_leak.verdict == "ACCEPT"
+    sg006 = [d for d in r_leak.diagnostics if d.get("rule_id") == "SG006"]
+    assert len(sg006) == 2
+
+    r_broken = verify_patch_local(
+        base_src=repo,
+        patch_path=_make_diff("mock.c", base_mock, broken_src, tmp_path / "broken.diff"),
+        harness_c=harness,
+        pov_paths=[pov],
+        valid_inputs=[v4, v16],
+    )
+    assert r_broken.verdict == "REJECT"

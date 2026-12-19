@@ -98,6 +98,7 @@ def _run_case(
     extra_compile_args: list[str] | None = None,
     target_bug_schedules: list[str] | set[str] | None = None,
     asan_options: str | None = None,
+    valid_inputs: list[Path] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     patch_path = tmp / f"{name.replace('/', '_')}.diff"
@@ -113,6 +114,7 @@ def _run_case(
         sanitizer="address",
         target_bug_schedules=target_bug_schedules,
         asan_options=asan_options,
+        valid_inputs=valid_inputs,
     )
     sarif_doc = build_sarif_log(
         [
@@ -286,6 +288,13 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         if not pov_list and pfile.parent != ai_patches_dir:
             pov_list = sorted(list(pfile.parent.glob("*.bin")) + list(pfile.parent.glob("*.pov")))
 
+        raw_valid = meta.get("valid_inputs") or []
+        valid_list: list[Path] = []
+        for raw_v in raw_valid:
+            rv = _resolve_optional_path(str(raw_v), pfile.parent, ai_patches_dir, bench_root)
+            if rv and rv.is_file():
+                valid_list.append(rv)
+
         harness_c = _resolve_optional_path(meta.get("harness_c"), pfile.parent, ai_patches_dir, bench_root)
         extra_args = [str(a) for a in meta.get("extra_compile_args", [])] or None
         raw_tbs = meta.get("target_bug_schedules")
@@ -306,6 +315,7 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
                 extra_compile_args=extra_args,
                 target_bug_schedules=tbs,
                 asan_options=meta.get("asan_options"),
+                valid_inputs=valid_list or None,
                 metadata={k: v for k, v in meta.items() if k not in ("patch", "base_src", "harness_c")},
             )
         )

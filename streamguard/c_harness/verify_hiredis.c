@@ -118,10 +118,19 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "diff";
 
     if (strcmp(mode, "normal") == 0) {
-        const char *req = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
-        HiredisVerifyCtx out;
-        int rc = run_hiredis_sched(SG_SCHED_ONESHOT, req, strlen(req), 0, &out);
-        return (rc == 0 && out.reply_count == 1) ? 0 : 1;
+        const char *streams[2] = {
+            "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n",
+            "+OK\r\n:123\r\n$3\r\nfoo\r\n",
+        };
+        const int expected_replies[2] = {1, 3};
+        for (int i = 0; i < 2; i++) {
+            HiredisVerifyCtx c0;
+            int rc0 = run_hiredis_sched(SG_SCHED_ONESHOT, streams[i], strlen(streams[i]), 0, &c0);
+            if (rc0 != 0 || c0.reply_count != expected_replies[i]) {
+                return 1;
+            }
+        }
+        return 0;
     }
 
     if (strcmp(mode, "pov") == 0 && argc > 2) {
@@ -188,23 +197,30 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "diff") == 0) {
-        const char *resp = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:42\r\n+OK\r\n$0\r\n\r\n";
-        size_t len = strlen(resp);
-        HiredisVerifyCtx one, c1, c2, c3, cd, cz;
-        int r0 = run_hiredis_sched(SG_SCHED_ONESHOT, resp, len, 0, &one);
-        int r1 = run_hiredis_sched(SG_SCHED_1BYTE, resp, len, 0, &c1);
-        int r2 = run_hiredis_sched(SG_SCHED_2BYTE, resp, len, 0, &c2);
-        int r3 = run_hiredis_sched(SG_SCHED_3BYTE, resp, len, 0, &c3);
-        int rd = run_hiredis_sched(SG_SCHED_DELIM, resp, len, 0, &cd);
-        int rz = run_hiredis_sched(SG_SCHED_ZERO_LEN, resp, len, 0, &cz);
-        HiredisVerifyCtx *all[] = {&c1, &c2, &c3, &cd, &cz};
-        int rcs[] = {r1, r2, r3, rd, rz};
-        if (r0 != 0 || one.reply_count != 3) return 2;
-        for (int i = 0; i < 5; i++) {
-            if (rcs[i] != r0 || all[i]->reply_count != one.reply_count || all[i]->digest != one.digest) {
-                fprintf(stderr, "DIFF_MISMATCH sched=%d rc=%d replies=%d/%d\n",
-                        i, rcs[i], all[i]->reply_count, one.reply_count);
-                return 2;
+        const char *resps[2] = {
+            "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:42\r\n+OK\r\n$0\r\n\r\n",
+            "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n",
+        };
+        const int exp_counts[2] = {3, 1};
+        for (int d = 0; d < 2; d++) {
+            const char *resp = resps[d];
+            size_t len = strlen(resp);
+            HiredisVerifyCtx one, c1, c2, c3, cd, cz;
+            int r0 = run_hiredis_sched(SG_SCHED_ONESHOT, resp, len, 0, &one);
+            int r1 = run_hiredis_sched(SG_SCHED_1BYTE, resp, len, 0, &c1);
+            int r2 = run_hiredis_sched(SG_SCHED_2BYTE, resp, len, 0, &c2);
+            int r3 = run_hiredis_sched(SG_SCHED_3BYTE, resp, len, 0, &c3);
+            int rd = run_hiredis_sched(SG_SCHED_DELIM, resp, len, 0, &cd);
+            int rz = run_hiredis_sched(SG_SCHED_ZERO_LEN, resp, len, 0, &cz);
+            HiredisVerifyCtx *all[] = {&c1, &c2, &c3, &cd, &cz};
+            int rcs[] = {r1, r2, r3, rd, rz};
+            if (r0 != 0 || one.reply_count != exp_counts[d]) return 2;
+            for (int i = 0; i < 5; i++) {
+                if (rcs[i] != r0 || all[i]->reply_count != one.reply_count || all[i]->digest != one.digest) {
+                    fprintf(stderr, "DIFF_MISMATCH stream=%d sched=%d rc=%d replies=%d/%d\n",
+                            d, i, rcs[i], all[i]->reply_count, one.reply_count);
+                    return 2;
+                }
             }
         }
         /* Malformed RESP should fail cleanly at protocol layer without ASan/LSan crash */

@@ -217,26 +217,45 @@ int main(int argc, char **argv) {
         return rc == 0 ? 0 : 2;
     }
 
+    if (strcmp(mode, "normal") == 0) {
+        const char *doc1 = "<root><item id=\"1\">x</item><item id=\"2\"/></root>";
+        const char *doc2 = "<!DOCTYPE a [<!ENTITY e 'ok'>]><a>&e;</a>";
+        const char *docs[2] = {doc1, doc2};
+        for (int i = 0; i < 2; i++) {
+            ExpatVerifyCtx c0, c1;
+            if (run_expat_sched(SG_SCHED_ONESHOT, (const uint8_t *)docs[i], strlen(docs[i]), 0, &c0) != 0) return 2;
+            if (run_expat_sched(SG_SCHED_1BYTE, (const uint8_t *)docs[i], strlen(docs[i]), 0, &c1) != 0) return 2;
+            if (c0.digest != c1.digest || c0.start_count != c1.start_count || c0.end_count != c1.end_count) return 2;
+        }
+        return 0;
+    }
+
     if (strcmp(mode, "diff") == 0) {
-        const char *valid = "<!DOCTYPE a [<!ENTITY e '<!--c-->ok'>]><a>&e;<b k=\"v\"><c>hi</c></b></a>";
-        size_t vlen = strlen(valid);
-        ExpatVerifyCtx one, c1, c2, c3, cd, cz;
-        int r0 = run_expat_sched(SG_SCHED_ONESHOT, (const uint8_t *)valid, vlen, 1, &one);
-        int r1 = run_expat_sched(SG_SCHED_1BYTE, (const uint8_t *)valid, vlen, 1, &c1);
-        int r2 = run_expat_sched(SG_SCHED_2BYTE, (const uint8_t *)valid, vlen, 1, &c2);
-        int r3 = run_expat_sched(SG_SCHED_3BYTE, (const uint8_t *)valid, vlen, 1, &c3);
-        int rd = run_expat_sched(SG_SCHED_DELIM, (const uint8_t *)valid, vlen, 1, &cd);
-        int rz = run_expat_sched(SG_SCHED_ZERO_LEN, (const uint8_t *)valid, vlen, 1, &cz);
-        ExpatVerifyCtx *all[] = {&c1, &c2, &c3, &cd, &cz};
-        int rcs[] = {r1, r2, r3, rd, rz};
-        if (r0 != 0) return 2;
-        for (int i = 0; i < 5; i++) {
-            if (rcs[i] != r0 || all[i]->digest != one.digest ||
-                all[i]->start_count != one.start_count || all[i]->end_count != one.end_count ||
-                all[i]->char_bytes != one.char_bytes || all[i]->comment_count != one.comment_count) {
-                fprintf(stderr, "DIFF_MISMATCH sched=%d rc=%d start=%d/%d end=%d/%d\n",
-                        i, rcs[i], all[i]->start_count, one.start_count, all[i]->end_count, one.end_count);
-                return 2;
+        const char *valid1 = "<!DOCTYPE a [<!ENTITY e '<!--c-->ok'>]><a>&e;<b k=\"v\"><c>hi</c></b></a>";
+        const char *valid2 = "<root><item id=\"1\">x</item><item id=\"2\"/></root>";
+        const char *docs[2] = {valid1, valid2};
+        const int suspends[2] = {1, 0};
+        for (int d = 0; d < 2; d++) {
+            const char *valid = docs[d];
+            size_t vlen = strlen(valid);
+            ExpatVerifyCtx one, c1, c2, c3, cd, cz;
+            int r0 = run_expat_sched(SG_SCHED_ONESHOT, (const uint8_t *)valid, vlen, suspends[d], &one);
+            int r1 = run_expat_sched(SG_SCHED_1BYTE, (const uint8_t *)valid, vlen, suspends[d], &c1);
+            int r2 = run_expat_sched(SG_SCHED_2BYTE, (const uint8_t *)valid, vlen, suspends[d], &c2);
+            int r3 = run_expat_sched(SG_SCHED_3BYTE, (const uint8_t *)valid, vlen, suspends[d], &c3);
+            int rd = run_expat_sched(SG_SCHED_DELIM, (const uint8_t *)valid, vlen, suspends[d], &cd);
+            int rz = run_expat_sched(SG_SCHED_ZERO_LEN, (const uint8_t *)valid, vlen, suspends[d], &cz);
+            ExpatVerifyCtx *all[] = {&c1, &c2, &c3, &cd, &cz};
+            int rcs[] = {r1, r2, r3, rd, rz};
+            if (r0 != 0) return 2;
+            for (int i = 0; i < 5; i++) {
+                if (rcs[i] != r0 || all[i]->digest != one.digest ||
+                    all[i]->start_count != one.start_count || all[i]->end_count != one.end_count ||
+                    all[i]->char_bytes != one.char_bytes || all[i]->comment_count != one.comment_count) {
+                    fprintf(stderr, "DIFF_MISMATCH doc=%d sched=%d rc=%d start=%d/%d end=%d/%d\n",
+                            d, i, rcs[i], all[i]->start_count, one.start_count, all[i]->end_count, one.end_count);
+                    return 2;
+                }
             }
         }
         /* Empty and malformed inputs should fail gracefully without sanitizer crashes */

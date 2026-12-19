@@ -501,6 +501,7 @@ def _default_schedules_for_target(target_kind: str, pov_files: list[Path]) -> li
     """Return list of (stage_name, argv, defect_class) for a supported target."""
     if target_kind == "libexpat":
         runs: list[tuple[str, list[str], str]] = [
+            ("normal_xml", ["normal"], "functional"),
             ("chunked_default_boundary", ["chunked_pov"], "chunk_boundary_crash"),
             ("abort_half_and_reset", ["abort_half"], "cleanup_leak"),
             ("differential_equivalence", ["diff"], "semantic_over_reject"),
@@ -633,10 +634,12 @@ def verify_patch_local(
     schedules: list[tuple[str, list[str], str]] | None = None,
     target_bug_schedules: list[str] | set[str] | None = None,
     asan_options: str | None = None,
+    valid_inputs: list[Path] | None = None,
 ) -> VerificationReport:
     """Execute the full 6-stage verification pipeline against an isolated source tree."""
     t0 = time.monotonic()
     pov_list = [Path(p) for p in (pov_paths or []) if Path(p).is_file()]
+    valid_list = [Path(p) for p in (valid_inputs or []) if Path(p).is_file()]
     detected = target_kind or detect_target_kind(base_src)
     base_rev = _git_rev_or_tree(base_src) if base_src.exists() else "missing"
 
@@ -649,6 +652,7 @@ def verify_patch_local(
         "target_kind": detected,
         "sanitizer": sanitizer,
         "harness": str(harness_c) if harness_c else (f"verify_{detected}.c" if detected else None),
+        "valid_inputs": [str(p) for p in valid_list],
     }
 
     with tempfile.TemporaryDirectory(prefix="sg_verify_") as td:
@@ -743,14 +747,16 @@ def verify_patch_local(
             )
 
         provenance["baseline_binary_sha256"] = base_build_stage["binary_sha256"]
-        schedule_runs = schedules if schedules is not None else (
-            _default_schedules_for_target(detected or "", pov_list)
-            or (
-                [(f"pov_{p.name}", [str(p)], "pov_reproduction") for p in pov_list]
-                if harness_c is not None and pov_list
-                else ([("custom_default", [], "functional")] if harness_c is not None else [])
-            )
-        )
+        schedule_runs = schedules
+        if schedule_runs is None:
+            schedule_runs = _default_schedules_for_target(detected or "", pov_list)
+            if not schedule_runs and harness_c is not None:
+                custom_runs: list[tuple[str, list[str], str]] = [
+                    (f"pov_{p.name}", [str(p)], "pov_reproduction") for p in pov_list
+                ] + [
+                    (f"valid_{vp.name}", [str(vp)], "functional") for vp in valid_list
+                ]
+                schedule_runs = custom_runs or [("custom_default", [], "functional")]
         if not schedule_runs:
             return VerificationReport(
                 verdict="INCONCLUSIVE",
@@ -903,6 +909,11 @@ def verify_patch_local(
                     )
             else:
                 comp_row["comparison"] = "pass"
+            comp_row["baseline_fixed"] = bool(
+                base_entry is not None
+                and base_entry.get("status") == "fail"
+                and entry.get("status") == "pass"
+            )
             comparison_rows.append(comp_row)
 
             if defect_class == "semantic_over_reject":
@@ -912,6 +923,18 @@ def verify_patch_local(
                 c_results.append(entry)
             else:
                 c_results.append(entry)
+                if sched_name.startswith("valid_"):
+                    e_results.append(
+                        {
+                            "schedule": f"diff_{sched_name}",
+                            "role": role,
+                            "baseline_exit": base_entry.get("exit_code") if base_entry else None,
+                            "patched_exit": entry.get("exit_code"),
+                            "status": "fail"
+                            if (base_entry is not None and base_entry.get("status") == "pass" and entry.get("status") == "fail")
+                            else "pass",
+                        }
+                    )
 
         provenance["baseline_vs_patched"] = comparison_rows
 
