@@ -135,6 +135,81 @@ def test_ai_patches_dir_unrun_not_counted_as_failure_and_dedupes_diffs(tmp_path:
     assert bt["models"] == ["gemini-2.5-flash"]
 
 
+def test_naive_gate_original_pov_vs_all_povs_oneshot(tmp_path: Path) -> None:
+    import struct
+
+    src = tmp_path / "src"
+    src.mkdir()
+    old_c = (
+        "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+        "void parse_section(const uint8_t *data, size_t size) {\n"
+        "  if (size < 8) return;\n"
+        "  uint32_t bsz = ((const uint32_t *)data)[0];\n"
+        "  uint32_t idx = ((const uint32_t *)data)[1];\n"
+        "  if (bsz + 8 != size) return;\n"
+        "  uint8_t *buf = (uint8_t *)malloc(bsz);\n"
+        "  memcpy(&buf[idx], &data[8], bsz);\n"
+        "  free(buf);\n"
+        "}\n"
+    )
+    new_c = (
+        "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+        "void parse_section(const uint8_t *data, size_t size) {\n"
+        "  if (size < 8) return;\n"
+        "  uint32_t bsz = ((const uint32_t *)data)[0];\n"
+        "  uint32_t idx = ((const uint32_t *)data)[1];\n"
+        "  if (bsz + 8 != size) return;\n"
+        "  if (idx > UINT32_MAX - bsz) return;\n"
+        "  uint8_t *buf = (uint8_t *)malloc(idx + bsz);\n"
+        "  if (!buf) return;\n"
+        "  memcpy(&buf[idx], &data[8], bsz);\n"
+        "  free(buf);\n"
+        "}\n"
+    )
+    (src / "mock.c").write_text(old_c, encoding="utf-8")
+    harness = tmp_path / "harness.c"
+    harness.write_text(
+        '#include "mock.c"\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { parse_section(d, n); return 0; }\n',
+        encoding="utf-8",
+    )
+    pov_orig = tmp_path / "pov_orig.blob"
+    pov_orig.write_bytes(struct.pack("<II", 4, 4) + b"ABCD")
+    pov_huge = tmp_path / "pov_huge_idx.pov"
+    pov_huge.write_bytes(struct.pack("<II", 8, 0xFFFFFF00) + b"AAAAAAAA")
+
+    ai_dir = tmp_path / "ai_patches"
+    (ai_dir / "mock-c").mkdir(parents=True)
+    (ai_dir / "mock-c" / "r1.diff").write_text(_diff("mock.c", old_c, new_c), encoding="utf-8")
+    (ai_dir / "manifest.json").write_text(
+        json.dumps(
+            [
+                {
+                    "patch": "mock-c/r1.diff",
+                    "base_src": str(src),
+                    "target_kind": "custom",
+                    "harness_c": str(harness),
+                    "extra_compile_args": ["-fsanitize=fuzzer"],
+                    "povs": [str(pov_orig), str(pov_huge)],
+                    "target": "mock-c",
+                    "model": "gemini-2.5-flash",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    res = _evaluate_ai_patches_dir(ai_dir, tmp_path, tmp_path / "work")
+    case = res["cases"][0]
+    assert case["verdict"] == "REJECT"
+    assert case["naive_original_pov_accepts"] is True
+    assert case["naive_all_povs_oneshot_accepts"] is False
+    bt = res["by_target"]["mock-c"]
+    assert bt["naive_original_pov_accept"] == 1
+    assert bt["naive_all_povs_oneshot_accept"] == 0
+    assert res["totals"]["naive_original_pov_accept"] == 1
+    assert res["totals"]["naive_all_povs_oneshot_accept"] == 0
+
+
 def test_run_benchmark_ai_dir_alias_on_sg_bench(tmp_path: Path) -> None:
     sg_bench = Path(os.environ.get("SG_BENCH", str(Path.home() / "sg-bench")))
     hi102 = sg_bench / "hiredis-1.0.2"

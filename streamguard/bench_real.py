@@ -36,29 +36,51 @@ def _unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
     return "".join(lines)
 
 
-def _naive_accepts_report(report: VerificationReport, target_kind: str | None, base_src: Path, tmp: Path, case_name: str) -> bool | None:
-    """Measure whether a one-shot baseline gate passes the candidate without chunk/leak/diff checks."""
+def _naive_accepts_report(
+    report: VerificationReport,
+    target_kind: str | None,
+    base_src: Path,
+    tmp: Path,
+    case_name: str,
+    pov_paths: list[Path] | None = None,
+) -> tuple[bool | None, bool | None]:
+    """Return ``(naive_original_pov_only, naive_all_povs_oneshot)``."""
     if report.stages.get("stage_c_build", {}).get("status") != "pass":
-        return False
+        return False, False
     runs = report.stages.get("stage_c_sanitizer", {}).get("runs", [])
-    pov_runs = [r for r in runs if str(r.get("schedule", "")).startswith("pov_")]
-    if pov_runs:
-        return all(r.get("status") == "pass" for r in pov_runs)
+    runs_by_sched = {str(r.get("schedule", "")): r.get("status") for r in runs}
+    if pov_paths:
+        orig_ok = runs_by_sched.get(f"pov_{pov_paths[0].name}") == "pass"
+        all_ok = all(runs_by_sched.get(f"pov_{p.name}") == "pass" for p in pov_paths)
+        return orig_ok, all_ok
+    oneshot_pov_runs = [
+        r
+        for r in runs
+        if str(r.get("schedule", "")).startswith("pov_")
+        and not str(r.get("schedule", "")).startswith("pov_all_")
+    ]
+    if oneshot_pov_runs:
+        orig_ok = oneshot_pov_runs[0].get("status") == "pass"
+        all_ok = all(r.get("status") == "pass" for r in oneshot_pov_runs)
+        return orig_ok, all_ok
     if target_kind == "nghttp2":
-        return None  # Verify via dedicated oneshot frame test below if needed; report explicitly
+        return None, None
     if target_kind == "hiredis":
         for r in runs:
             if r.get("schedule") == "normal_resp":
-                return r.get("status") == "pass"
-        return False
+                ok = r.get("status") == "pass"
+                return ok, ok
+        return False, False
     if target_kind == "picohttpparser":
         for r in runs:
             if r.get("schedule") == "oneshot_valid":
-                return r.get("status") == "pass"
-        return False
+                ok = r.get("status") == "pass"
+                return ok, ok
+        return False, False
     if target_kind == "libexpat":
-        return True if "flawed" in case_name or report.verdict == "ACCEPT" else None
-    return None
+        ok = True if "flawed" in case_name or report.verdict == "ACCEPT" else None
+        return ok, ok
+    return None, None
 
 
 def _run_case(
@@ -112,9 +134,12 @@ def _run_case(
             for d in report.confirmed_defects
         ]
     )
-    naive_ok = _naive_accepts_report(report, target_kind, base_src, tmp, name)
+    naive_orig_ok, naive_all_ok = _naive_accepts_report(
+        report, target_kind, base_src, tmp, name, pov_paths=pov_paths
+    )
     if naive_expected is not None and report.stages.get("stage_c_build", {}).get("status") == "pass":
-        naive_ok = naive_expected
+        naive_orig_ok = naive_expected
+        naive_all_ok = naive_expected
 
     stage_runs = {
         r.get("schedule"): r.get("status")
@@ -128,7 +153,8 @@ def _run_case(
         "expected_verdict": expected_verdict,
         "verdict": report.verdict,
         "matches_expected": (report.verdict == expected_verdict) if expected_verdict is not None else None,
-        "naive_oneshot_accepts": naive_ok,
+        "naive_original_pov_accepts": naive_orig_ok,
+        "naive_all_povs_oneshot_accepts": naive_all_ok,
         "ast_new_regressions": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG004"),
         "sg006_warnings": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG006"),
         "sg007_warnings": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG007"),
@@ -302,7 +328,9 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
                 "inconclusive": 0,
                 "sg006_warnings": 0,
                 "sg007_warnings": 0,
-                "naive_accept": 0,
+                "naive_original_pov_accept": 0,
+                "naive_all_povs_oneshot_accept": 0,
+                "cost_usd": 0.0,
                 "models": [],
             }
             seen_diffs[tkey] = set()
@@ -319,6 +347,8 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         b["runs"] += 1
         b["attempts"] += 1
         b["timeouts_no_patch"] += 1
+        if isinstance(fa.get("cost_usd"), (int, float)):
+            b["cost_usd"] += float(fa["cost_usd"])
         if fa.get("model"):
             seen_models[tkey].add(str(fa["model"]))
 
@@ -331,6 +361,8 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         b["runs"] += 1
         b["attempts"] += 1
         b["patches_produced"] += 1
+        if isinstance(meta.get("cost_usd"), (int, float)):
+            b["cost_usd"] += float(meta["cost_usd"])
         if rel in norm_diff_by_name and norm_diff_by_name[rel]:
             seen_diffs[tkey].add(norm_diff_by_name[rel])
         if meta.get("model"):
@@ -340,12 +372,31 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
             b[v] += 1
         b["sg006_warnings"] += int(c.get("sg006_warnings", 0))
         b["sg007_warnings"] += int(c.get("sg007_warnings", 0))
-        if c.get("naive_oneshot_accepts") is True:
-            b["naive_accept"] += 1
+        if c.get("naive_original_pov_accepts") is True:
+            b["naive_original_pov_accept"] += 1
+        if c.get("naive_all_povs_oneshot_accepts") is True:
+            b["naive_all_povs_oneshot_accept"] += 1
 
     for tkey, b in by_target.items():
         b["distinct_patches"] = len(seen_diffs[tkey])
+        b["cost_usd"] = round(float(b["cost_usd"]), 6)
         b["models"] = sorted(seen_models[tkey])
+
+    totals = {
+        "runs": sum(b["runs"] for b in by_target.values()),
+        "unrun": sum(b["unrun"] for b in by_target.values()),
+        "patches_produced": sum(b["patches_produced"] for b in by_target.values()),
+        "timeouts_no_patch": sum(b["timeouts_no_patch"] for b in by_target.values()),
+        "distinct_patches": sum(b["distinct_patches"] for b in by_target.values()),
+        "accept": sum(b["accept"] for b in by_target.values()),
+        "reject": sum(b["reject"] for b in by_target.values()),
+        "inconclusive": sum(b["inconclusive"] for b in by_target.values()),
+        "sg006_warnings": sum(b["sg006_warnings"] for b in by_target.values()),
+        "sg007_warnings": sum(b["sg007_warnings"] for b in by_target.values()),
+        "naive_original_pov_accept": sum(b["naive_original_pov_accept"] for b in by_target.values()),
+        "naive_all_povs_oneshot_accept": sum(b["naive_all_povs_oneshot_accept"] for b in by_target.values()),
+        "cost_usd": round(sum(float(b["cost_usd"]) for b in by_target.values()), 6),
+    }
 
     return {
         "status": "evaluated",
@@ -357,6 +408,7 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         "failed_attempts": failed_attempts,
         "unrun_attempts": unrun_attempts,
         "by_target": by_target,
+        "totals": totals,
         "cases": cases,
     }
 
@@ -628,7 +680,7 @@ def run_benchmark(bench_root: Path = SG_BENCH, ai_patches_dir: Path | None = Non
         "historical_upstream_correct": sum(1 for r in hist if r["matches_expected"]),
         "synthetic_control_count": len(synth),
         "synthetic_control_rejected_by_streamguard": sum(1 for r in synth if r["verdict"] == "REJECT"),
-        "synthetic_control_false_accepted_by_naive": sum(1 for r in synth if r["naive_oneshot_accepts"] is True),
+        "synthetic_control_false_accepted_by_naive": sum(1 for r in synth if r["naive_original_pov_accepts"] is True),
         "skipped_targets": skipped,
     }
     return {"summary": summary, "results": results, "ai_patches": ai_status}
