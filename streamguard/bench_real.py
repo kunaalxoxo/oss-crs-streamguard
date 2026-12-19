@@ -36,11 +36,16 @@ def _unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
     return "".join(lines)
 
 
-def _naive_accepts_report(report: VerificationReport, target_kind: str, base_src: Path, tmp: Path, case_name: str) -> bool | None:
+def _naive_accepts_report(report: VerificationReport, target_kind: str | None, base_src: Path, tmp: Path, case_name: str) -> bool | None:
     """Measure whether a one-shot baseline gate passes the candidate without chunk/leak/diff checks."""
+    if report.stages.get("stage_c_build", {}).get("status") != "pass":
+        return False
+    runs = report.stages.get("stage_c_sanitizer", {}).get("runs", [])
+    pov_runs = [r for r in runs if str(r.get("schedule", "")).startswith("pov_")]
+    if pov_runs:
+        return all(r.get("status") == "pass" for r in pov_runs)
     if target_kind == "nghttp2":
         return None  # Verify via dedicated oneshot frame test below if needed; report explicitly
-    runs = report.stages.get("stage_c_sanitizer", {}).get("runs", [])
     if target_kind == "hiredis":
         for r in runs:
             if r.get("schedule") == "normal_resp":
@@ -52,11 +57,6 @@ def _naive_accepts_report(report: VerificationReport, target_kind: str, base_src
                 return r.get("status") == "pass"
         return False
     if target_kind == "libexpat":
-        # Re-run the expat harness in non-suspended single-buffer valid XML mode via diff/oneshot proxy:
-        # Specifically run verify_expat against an un-chunked valid XML PoV check using built binary if still around,
-        # or inspect whether non-chunked compile succeeded cleanly.
-        if report.stages.get("stage_c_build", {}).get("status") != "pass":
-            return False
         return True if "flawed" in case_name or report.verdict == "ACCEPT" else None
     return None
 
@@ -65,19 +65,27 @@ def _run_case(
     *,
     name: str,
     provenance_class: str,
-    target_kind: str,
+    target_kind: str | None,
     base_src: Path,
     patch_text: str,
-    expected_verdict: str,
+    expected_verdict: str | None,
     tmp: Path,
     naive_expected: bool | None = None,
+    pov_paths: list[Path] | None = None,
+    harness_c: Path | None = None,
+    extra_compile_args: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    patch_path = tmp / f"{name}.diff"
+    patch_path = tmp / f"{name.replace('/', '_')}.diff"
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
     patch_path.write_text(patch_text, encoding="utf-8")
     report = verify_patch_local(
         base_src=base_src,
         patch_path=patch_path,
         target_kind=target_kind,
+        pov_paths=pov_paths,
+        harness_c=harness_c,
+        extra_compile_args=extra_compile_args,
         sanitizer="address",
     )
     sarif_doc = build_sarif_log(
@@ -104,19 +112,144 @@ def _run_case(
     if naive_expected is not None and report.stages.get("stage_c_build", {}).get("status") == "pass":
         naive_ok = naive_expected
 
-    return {
+    stage_runs = {
+        r.get("schedule"): r.get("status")
+        for r in report.stages.get("stage_c_sanitizer", {}).get("runs", [])
+        if r.get("schedule")
+    }
+    entry: dict[str, Any] = {
         "name": name,
         "provenance_class": provenance_class,
-        "target_kind": target_kind,
+        "target_kind": report.provenance.get("target_kind") or target_kind,
         "expected_verdict": expected_verdict,
         "verdict": report.verdict,
-        "matches_expected": report.verdict == expected_verdict,
+        "matches_expected": (report.verdict == expected_verdict) if expected_verdict is not None else None,
         "naive_oneshot_accepts": naive_ok,
         "ast_new_regressions": len(report.diagnostics),
         "confirmed_defects": [d.get("defect_class") for d in report.confirmed_defects],
+        "schedule_results": stage_runs,
         "sarif_results": len(sarif_doc["runs"][0]["results"]),
         "elapsed_sec": report.elapsed_sec,
         "summary": report.summary,
+    }
+    if metadata:
+        entry["metadata"] = metadata
+    return entry
+
+
+_AI_TARGET_ALIASES: dict[str, tuple[str | None, str]] = {
+    "expat-cve-2022-40674": ("libexpat", "expat-2.4.8"),
+    "expat-2.4.8": ("libexpat", "expat-2.4.8"),
+    "expat-2.4.9": ("libexpat", "expat-2.4.9"),
+    "expat-2.4.3": ("libexpat", "expat-2.4.3"),
+    "libexpat": ("libexpat", "expat-2.4.8"),
+    "hiredis-cve-2021-32765": ("hiredis", "hiredis-1.0.2"),
+    "hiredis-1.0.2": ("hiredis", "hiredis-1.0.2"),
+    "hiredis-bool-assert": ("hiredis", "hiredis-1.0.0"),
+    "hiredis-1.0.0": ("hiredis", "hiredis-1.0.0"),
+    "hiredis": ("hiredis", "hiredis-1.0.2"),
+    "nghttp2-1.54.0": ("nghttp2", "nghttp2-1.54.0"),
+    "nghttp2": ("nghttp2", "nghttp2-1.54.0"),
+    "picohttpparser": ("picohttpparser", "picohttpparser"),
+}
+
+
+def _resolve_optional_path(raw: str | None, *roots: Path) -> Path | None:
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    for root in roots:
+        cand = root / p
+        if cand.exists():
+            return cand
+    return roots[0] / p if roots else p
+
+
+def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) -> dict[str, Any]:
+    """Evaluate real CRS/LLM-generated patch files under ``ai_patches_dir``."""
+    manifest_file = ai_patches_dir / "manifest.json"
+    manifest_by_rel: dict[str, dict[str, Any]] = {}
+    if manifest_file.is_file():
+        loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            for row in loaded:
+                if isinstance(row, dict) and row.get("patch"):
+                    manifest_by_rel[Path(str(row["patch"])).as_posix()] = row
+        elif isinstance(loaded, dict):
+            for k, row in loaded.items():
+                if isinstance(row, dict):
+                    manifest_by_rel[Path(str(k)).as_posix()] = row
+
+    ai_files = sorted(set(ai_patches_dir.rglob("*.diff")) | set(ai_patches_dir.rglob("*.patch")))
+    if not ai_files:
+        return {"status": "empty", "dir": str(ai_patches_dir), "count": 0, "cases": []}
+
+    cases: list[dict[str, Any]] = []
+    for pfile in ai_files:
+        rel = pfile.relative_to(ai_patches_dir).as_posix()
+        meta = dict(manifest_by_rel.get(rel, {}))
+        parent_key = pfile.parent.name if pfile.parent != ai_patches_dir else ""
+        alias_kind, alias_subdir = _AI_TARGET_ALIASES.get(parent_key, (None, ""))
+        if not alias_subdir:
+            for key, spec in _AI_TARGET_ALIASES.items():
+                if pfile.stem.startswith(key + "__") or pfile.stem.startswith(key + "_"):
+                    alias_kind, alias_subdir = spec
+                    break
+
+        target_kind = meta.get("target_kind", alias_kind)
+        base_src = _resolve_optional_path(meta.get("base_src"), ai_patches_dir, bench_root)
+        if base_src is None and alias_subdir:
+            base_src = bench_root / alias_subdir
+        if base_src is None or not base_src.exists():
+            cases.append(
+                {
+                    "name": rel,
+                    "provenance_class": "ai_generated",
+                    "target_kind": target_kind,
+                    "verdict": "INCONCLUSIVE",
+                    "summary": f"Missing base_src for AI patch '{rel}'",
+                    "metadata": meta,
+                }
+            )
+            continue
+
+        pov_list: list[Path] = []
+        raw_povs = meta.get("povs") or ([meta["pov"]] if meta.get("pov") else [])
+        for raw_p in raw_povs:
+            rp = _resolve_optional_path(str(raw_p), pfile.parent, ai_patches_dir, bench_root)
+            if rp and rp.is_file():
+                pov_list.append(rp)
+        if not pov_list and pfile.parent != ai_patches_dir:
+            pov_list = sorted(list(pfile.parent.glob("*.bin")) + list(pfile.parent.glob("*.pov")))
+
+        harness_c = _resolve_optional_path(meta.get("harness_c"), pfile.parent, ai_patches_dir, bench_root)
+        extra_args = [str(a) for a in meta.get("extra_compile_args", [])] or None
+        cases.append(
+            _run_case(
+                name=rel,
+                provenance_class="ai_generated",
+                target_kind=target_kind,
+                base_src=base_src,
+                patch_text=pfile.read_text(encoding="utf-8", errors="replace"),
+                expected_verdict=meta.get("expected_verdict"),
+                tmp=tmp,
+                pov_paths=pov_list or None,
+                harness_c=harness_c,
+                extra_compile_args=extra_args,
+                metadata={k: v for k, v in meta.items() if k not in ("patch", "base_src", "harness_c")},
+            )
+        )
+
+    return {
+        "status": "evaluated",
+        "dir": str(ai_patches_dir),
+        "count": len(cases),
+        "accepted": sum(1 for c in cases if c.get("verdict") == "ACCEPT"),
+        "rejected": sum(1 for c in cases if c.get("verdict") == "REJECT"),
+        "inconclusive": sum(1 for c in cases if c.get("verdict") == "INCONCLUSIVE"),
+        "cases": cases,
     }
 
 
@@ -364,16 +497,15 @@ def run_benchmark(bench_root: Path = SG_BENCH, ai_patches_dir: Path | None = Non
         else:
             skipped.append({"target": "picohttpparser", "reason": f"Missing picohttpparser under {bench_root}"})
 
-    # Optional AI-generated CRS patches directory
+    # Optional AI-generated CRS patches directory (evaluated while tmp is still needed)
     ai_status: dict[str, Any] = {
         "status": "not_run",
-        "reason": "No --ai-patches-dir provided (no LLM API keys or 630-patch CRS dataset available locally).",
+        "reason": "No --ai-patches-dir provided.",
         "cases": [],
     }
     if ai_patches_dir is not None and ai_patches_dir.is_dir():
-        ai_files = sorted(ai_patches_dir.glob("*.diff")) + sorted(ai_patches_dir.glob("*.patch"))
-        if ai_files:
-            ai_status = {"status": "loaded", "count": len(ai_files), "files": [str(f) for f in ai_files]}
+        with tempfile.TemporaryDirectory(prefix="sg_ai_bench_") as ai_td:
+            ai_status = _evaluate_ai_patches_dir(ai_patches_dir, bench_root, Path(ai_td))
 
     hist = [r for r in results if r["provenance_class"] == "historical_upstream"]
     synth = [r for r in results if r["provenance_class"] == "synthetic_control"]

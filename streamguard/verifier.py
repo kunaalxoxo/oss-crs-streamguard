@@ -597,7 +597,11 @@ def verify_patch_local(
         provenance["rebuilt_binary_sha256"] = build_stage["binary_sha256"]
         schedule_runs = schedules if schedules is not None else (
             _default_schedules_for_target(detected or "", pov_list)
-            or ([("custom_default", [], "functional")] if harness_c is not None else [])
+            or (
+                [(f"pov_{p.name}", [str(p)], "pov_reproduction") for p in pov_list]
+                if harness_c is not None and pov_list
+                else ([("custom_default", [], "functional")] if harness_c is not None else [])
+            )
         )
         if not schedule_runs:
             return VerificationReport(
