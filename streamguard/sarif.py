@@ -42,6 +42,11 @@ RULE_DEFINITIONS: dict[str, dict[str, str]] = {
         "shortDescription": "Dynamic schedule failed identically on unpatched baseline source (non-blocking)",
         "defaultLevel": "warning",
     },
+    "SG007": {
+        "name": "AllocationSizeExpansion",
+        "shortDescription": "Patch expands heap allocation size using an index or offset expression",
+        "defaultLevel": "warning",
+    },
 }
 
 

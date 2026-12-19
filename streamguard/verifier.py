@@ -16,7 +16,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .ast_leak_check import LeakFinding, analyze_ast_regression, scan_c_source
+from .ast_leak_check import (
+    LeakFinding,
+    analyze_ast_regression,
+    detect_allocation_growth_regression,
+    scan_c_source,
+)
 from .sarif import build_sarif_log, make_sarif_result, write_sarif_file
 
 logger = logging.getLogger("streamguard.verifier")
@@ -75,9 +80,9 @@ def check_ast_leak_regression(
 
 
 def run_cmd(
-    cmd: list[str], cwd: Path | None = None, timeout: float | None = 30
+    cmd: list[str], cwd: Path | None = None, timeout: float | None = 30, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=False, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(cmd, check=False, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -307,6 +312,7 @@ def _run_ast_stage(base_src: Path, work_src: Path, changed_files: list[str]) -> 
     changed_functions: list[str] = []
     new_regressions: list[dict[str, Any]] = []
     preexisting: list[dict[str, Any]] = []
+    allocation_growth: list[dict[str, Any]] = []
 
     for rel in c_files:
         src_root = _resolve_patch_source_root(base_src, [rel])
@@ -320,12 +326,14 @@ def _run_ast_stage(base_src: Path, work_src: Path, changed_files: list[str]) -> 
         changed_functions.extend(f"{rel}:{fn}" for fn in res["changed_functions"])  # type: ignore[arg-type]
         new_regressions.extend(f.to_dict() for f in res["new_regressions"])
         preexisting.extend(f.to_dict() for f in res["preexisting"])
+        allocation_growth.extend(detect_allocation_growth_regression(base_text, patched_text, rel))
 
     return {
-        "status": "warn" if new_regressions else "pass",
+        "status": "warn" if (new_regressions or allocation_growth) else "pass",
         "c_files_checked": c_files,
         "changed_functions": changed_functions,
         "new_regressions": new_regressions,
+        "allocation_growth": allocation_growth,
         "preexisting_count": len(preexisting),
     }
 
@@ -583,12 +591,13 @@ def _execute_schedule_runs(
     cwd: Path,
     schedule_runs: list[tuple[str, list[str], str]],
     timeout_sec: float,
+    env: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Execute dynamic schedules against a compiled harness binary."""
     runs: list[dict[str, Any]] = []
     for sched_name, argv, defect_class in schedule_runs:
         try:
-            proc = run_cmd([str(bin_path), *argv], cwd=cwd, timeout=timeout_sec)
+            proc = run_cmd([str(bin_path), *argv], cwd=cwd, timeout=timeout_sec, env=env)
         except subprocess.TimeoutExpired:
             runs.append({"schedule": sched_name, "argv": argv, "defect_class": defect_class, "status": "timeout", "exit_code": 124})
             return runs, True
@@ -623,6 +632,7 @@ def verify_patch_local(
     timeout_sec: float = 30.0,
     schedules: list[tuple[str, list[str], str]] | None = None,
     target_bug_schedules: list[str] | set[str] | None = None,
+    asan_options: str | None = None,
 ) -> VerificationReport:
     """Execute the full 6-stage verification pipeline against an isolated source tree."""
     t0 = time.monotonic()
@@ -688,6 +698,19 @@ def verify_patch_local(
                     "message": reg["reason"],
                 }
             )
+        for g in stage_b.get("allocation_growth", []):
+            diagnostics.append(
+                {
+                    "rule_id": "SG007",
+                    "defect_class": "allocation_size_expansion",
+                    "file": g["file"],
+                    "function": g["function"],
+                    "line": g["line"],
+                    "status": "warning",
+                    "confirmed": False,
+                    "message": g["message"],
+                }
+            )
 
         if detected is None and harness_c is None:
             return VerificationReport(
@@ -749,8 +772,18 @@ def verify_patch_local(
             for s in schedule_runs
         }
 
+        effective_asan = asan_options
+        if effective_asan is None and stage_b.get("allocation_growth"):
+            effective_asan = "max_allocation_size_mb=64:allocator_may_return_null=0"
+        run_env: dict[str, str] | None = None
+        if effective_asan:
+            run_env = dict(os.environ)
+            prev_asan = run_env.get("ASAN_OPTIONS", "").strip(":")
+            run_env["ASAN_OPTIONS"] = f"{prev_asan}:{effective_asan}" if prev_asan else effective_asan
+            provenance["asan_options"] = run_env["ASAN_OPTIONS"]
+
         provenance["schedules"] = [s[0] for s in schedule_runs]
-        base_runs, base_timeout = _execute_schedule_runs(base_bin_opt, base_build_dir, schedule_runs, timeout_sec)
+        base_runs, base_timeout = _execute_schedule_runs(base_bin_opt, base_build_dir, schedule_runs, timeout_sec, env=run_env)
         for r in base_runs:
             r["role"] = role_by_sched.get(r["schedule"], "secondary")
         baseline_stage = {"build": base_build_stage, "runs": base_runs}
@@ -802,7 +835,7 @@ def verify_patch_local(
             )
 
         provenance["rebuilt_binary_sha256"] = build_stage["binary_sha256"]
-        pat_runs, had_timeout = _execute_schedule_runs(bin_path_opt, build_dir, schedule_runs, timeout_sec)
+        pat_runs, had_timeout = _execute_schedule_runs(bin_path_opt, build_dir, schedule_runs, timeout_sec, env=run_env)
         base_by_sched = {r["schedule"]: r for r in base_runs}
 
         c_results: list[dict[str, Any]] = []
@@ -903,11 +936,14 @@ def verify_patch_local(
             verdict = "ACCEPT"
             pre_cnt = sum(1 for d in diagnostics if d.get("rule_id") == "SG006")
             ast_cnt = sum(1 for d in diagnostics if d.get("rule_id") == "SG004")
+            sg7_cnt = sum(1 for d in diagnostics if d.get("rule_id") == "SG007")
             notes: list[str] = []
             if pre_cnt:
                 notes.append(f"{pre_cnt} SG006 pre-existing warnings")
             if ast_cnt:
                 notes.append(f"{ast_cnt} unconfirmed AST warnings")
+            if sg7_cnt:
+                notes.append(f"{sg7_cnt} SG007 allocation-growth warnings")
             summary = f"Accepted across {len(c_results)} sanitizer/incremental/differential schedules" + (
                 f" ({', '.join(notes)})" if notes else ""
             )
@@ -1049,7 +1085,11 @@ def _sarif_from_report(report: VerificationReport, sarif_path: Path) -> Path:
                 discovery_method=(
                     "streamguard_baseline_comparison"
                     if w.get("rule_id") == "SG006"
-                    else "streamguard_tree_sitter_ast_diff"
+                    else (
+                        "streamguard_ast_allocation_growth"
+                        if w.get("rule_id") == "SG007"
+                        else "streamguard_tree_sitter_ast_diff"
+                    )
                 ),
                 verification_schedule=str(w.get("schedule") or "static_diff"),
                 evidence=str(w.get("message", "")),

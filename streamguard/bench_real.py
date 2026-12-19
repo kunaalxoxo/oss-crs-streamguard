@@ -75,6 +75,7 @@ def _run_case(
     harness_c: Path | None = None,
     extra_compile_args: list[str] | None = None,
     target_bug_schedules: list[str] | set[str] | None = None,
+    asan_options: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     patch_path = tmp / f"{name.replace('/', '_')}.diff"
@@ -89,6 +90,7 @@ def _run_case(
         extra_compile_args=extra_compile_args,
         sanitizer="address",
         target_bug_schedules=target_bug_schedules,
+        asan_options=asan_options,
     )
     sarif_doc = build_sarif_log(
         [
@@ -129,6 +131,7 @@ def _run_case(
         "naive_oneshot_accepts": naive_ok,
         "ast_new_regressions": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG004"),
         "sg006_warnings": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG006"),
+        "sg007_warnings": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG007"),
         "confirmed_defects": [d.get("defect_class") for d in report.confirmed_defects],
         "schedule_results": stage_runs,
         "sarif_results": len(sarif_doc["runs"][0]["results"]),
@@ -174,20 +177,28 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
     """Evaluate real CRS/LLM-generated patch files under ``ai_patches_dir``."""
     manifest_file = ai_patches_dir / "manifest.json"
     manifest_by_rel: dict[str, dict[str, Any]] = {}
+    failed_attempts: list[dict[str, Any]] = []
     if manifest_file.is_file():
         loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+        rows: list[dict[str, Any]] = []
         if isinstance(loaded, list):
-            for row in loaded:
-                if isinstance(row, dict) and row.get("patch"):
-                    manifest_by_rel[Path(str(row["patch"])).as_posix()] = row
+            rows = [r for r in loaded if isinstance(r, dict)]
         elif isinstance(loaded, dict):
-            for k, row in loaded.items():
-                if isinstance(row, dict):
-                    manifest_by_rel[Path(str(k)).as_posix()] = row
+            if isinstance(loaded.get("runs"), list) or isinstance(loaded.get("patches"), list):
+                rows = [r for r in (loaded.get("runs") or loaded.get("patches") or []) if isinstance(r, dict)]
+            else:
+                for k, row in loaded.items():
+                    if isinstance(row, dict):
+                        manifest_by_rel[Path(str(k)).as_posix()] = row
+        for row in rows:
+            if row.get("patch"):
+                manifest_by_rel[Path(str(row["patch"])).as_posix()] = row
+            else:
+                failed_attempts.append(row)
 
     ai_files = sorted(set(ai_patches_dir.rglob("*.diff")) | set(ai_patches_dir.rglob("*.patch")))
-    if not ai_files:
-        return {"status": "empty", "dir": str(ai_patches_dir), "count": 0, "cases": []}
+    if not ai_files and not failed_attempts:
+        return {"status": "empty", "dir": str(ai_patches_dir), "count": 0, "cases": [], "by_target": {}, "failed_attempts": []}
 
     cases: list[dict[str, Any]] = []
     for pfile in ai_files:
@@ -244,9 +255,46 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
                 harness_c=harness_c,
                 extra_compile_args=extra_args,
                 target_bug_schedules=tbs,
+                asan_options=meta.get("asan_options"),
                 metadata={k: v for k, v in meta.items() if k not in ("patch", "base_src", "harness_c")},
             )
         )
+
+    by_target: dict[str, dict[str, int]] = {}
+
+    def _bucket(tkey: str) -> dict[str, int]:
+        if tkey not in by_target:
+            by_target[tkey] = {
+                "attempts": 0,
+                "patches_produced": 0,
+                "accept": 0,
+                "reject": 0,
+                "inconclusive": 0,
+                "sg006_warnings": 0,
+                "sg007_warnings": 0,
+                "naive_accept": 0,
+            }
+        return by_target[tkey]
+
+    for fa in failed_attempts:
+        tkey = str(fa.get("target") or fa.get("bug_id") or fa.get("target_kind") or "unknown")
+        _bucket(tkey)["attempts"] += 1
+
+    for c in cases:
+        meta = c.get("metadata") or {}
+        rel = str(c.get("name", ""))
+        parent_name = Path(rel).parent.name if "/" in rel else ""
+        tkey = str(meta.get("target") or parent_name or meta.get("bug_id") or c.get("target_kind") or "unknown")
+        b = _bucket(tkey)
+        b["attempts"] += 1
+        b["patches_produced"] += 1
+        v = str(c.get("verdict", "")).lower()
+        if v in ("accept", "reject", "inconclusive"):
+            b[v] += 1
+        b["sg006_warnings"] += int(c.get("sg006_warnings", 0))
+        b["sg007_warnings"] += int(c.get("sg007_warnings", 0))
+        if c.get("naive_oneshot_accepts") is True:
+            b["naive_accept"] += 1
 
     return {
         "status": "evaluated",
@@ -255,6 +303,8 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
         "accepted": sum(1 for c in cases if c.get("verdict") == "ACCEPT"),
         "rejected": sum(1 for c in cases if c.get("verdict") == "REJECT"),
         "inconclusive": sum(1 for c in cases if c.get("verdict") == "INCONCLUSIVE"),
+        "failed_attempts": failed_attempts,
+        "by_target": by_target,
         "cases": cases,
     }
 

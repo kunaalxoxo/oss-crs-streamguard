@@ -63,9 +63,18 @@ def test_ai_patches_dir_manifest_evaluates_custom_target(tmp_path: Path) -> None
                     "base_src": str(src),
                     "target_kind": "custom",
                     "harness_c": str(harness),
+                    "target": "custom-demo",
                     "crs": "crs-gemini-cli",
                     "model": "gemini-2.5-flash",
-                }
+                },
+                {
+                    "patch": None,
+                    "target": "custom-demo",
+                    "run_id": "custom-demo-timeout",
+                    "status": "timeout",
+                    "crs": "crs-gemini-cli",
+                    "model": "gemini-2.5-flash",
+                },
             ]
         ),
         encoding="utf-8",
@@ -74,6 +83,10 @@ def test_ai_patches_dir_manifest_evaluates_custom_target(tmp_path: Path) -> None
     res = _evaluate_ai_patches_dir(ai_dir, tmp_path, tmp_path / "work")
     assert res["status"] == "evaluated"
     assert res["count"] == 1
+    assert len(res["failed_attempts"]) == 1
+    bt = res["by_target"]["custom-demo"]
+    assert bt["attempts"] == 2
+    assert bt["patches_produced"] == 1
     case = res["cases"][0]
     assert case["provenance_class"] == "ai_generated"
     assert case["metadata"]["crs"] == "crs-gemini-cli"

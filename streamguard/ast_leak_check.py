@@ -689,6 +689,130 @@ def _function_bodies_by_name(src_text: str) -> dict[str, str]:
     return bodies
 
 
+_GROWTH_ALLOC_FNS = frozenset({"malloc", "calloc", "realloc"})
+_OFFSET_NAME_RE = re.compile(r"(?:^|_)(?:idx|index|off|offset|pos|cursor|start)(?:$|_)", re.IGNORECASE)
+
+
+def _expr_idents_and_growth(node: Node, src: bytes, local_inits: dict[str, Node], seen_vars: set[str] | None = None) -> tuple[set[str], bool]:
+    """Collect non-sizeof identifiers and whether an additive/scaling operator appears."""
+    idents: set[str] = set()
+    has_growth = False
+    visited = seen_vars or set()
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "sizeof_expression":
+            continue
+        if cur.type == "binary_expression":
+            op = cur.child_by_field_name("operator")
+            if op is not None and _node_text(op, src) in {"+", "*", "<<"}:
+                has_growth = True
+        if cur.type == "identifier":
+            name = _node_text(cur, src)
+            idents.add(name)
+            if name in local_inits and name not in visited:
+                visited.add(name)
+                stack.append(local_inits[name])
+            continue
+        stack.extend(cur.children)
+    return idents, has_growth
+
+
+def _fn_alloc_profiles(src_text: str) -> dict[str, dict[str, object]]:
+    src = src_text.encode("utf-8", errors="replace")
+    parser = Parser(C_LANGUAGE)
+    tree = parser.parse(src)
+    profiles: dict[str, dict[str, object]] = {}
+    for fn_node in _walk(tree.root_node):
+        if fn_node.type != "function_definition":
+            continue
+        fn = _function_name(fn_node, src)
+        subscript_idents: set[str] = set()
+        local_inits: dict[str, Node] = {}
+        calls: list[tuple[int, str, str, set[str], bool]] = []
+        for sub in _walk(fn_node):
+            if sub.type == "subscript_expression":
+                idx_node = sub.child_by_field_name("index")
+                if idx_node is not None:
+                    for n in _walk(idx_node):
+                        if n.type == "identifier":
+                            subscript_idents.add(_node_text(n, src))
+            elif sub.type == "init_declarator":
+                decl = sub.child_by_field_name("declarator")
+                val = sub.child_by_field_name("value")
+                if decl is not None and val is not None:
+                    for n in _walk(decl):
+                        if n.type == "identifier":
+                            local_inits[_node_text(n, src)] = val
+                            break
+        for call in _walk(fn_node):
+            if call.type != "call_expression":
+                continue
+            callee_node = call.child_by_field_name("function")
+            if callee_node is None or callee_node.type != "identifier":
+                continue
+            callee = _node_text(callee_node, src)
+            if callee not in _GROWTH_ALLOC_FNS:
+                continue
+            arg_list = call.child_by_field_name("arguments")
+            if arg_list is None:
+                continue
+            args = [c for c in arg_list.named_children]
+            size_nodes = args[:2] if callee == "calloc" else ([args[1]] if callee == "realloc" and len(args) >= 2 else args[:1])
+            if not size_nodes:
+                continue
+            all_idents: set[str] = set()
+            has_growth = False
+            for sn in size_nodes:
+                ids, gr = _expr_idents_and_growth(sn, src, local_inits)
+                all_idents |= ids
+                has_growth = has_growth or gr
+            calls.append((call.start_point[0] + 1, callee, ", ".join(_node_text(sn, src) for sn in size_nodes), all_idents, has_growth))
+        profiles[fn] = {"subscript_idents": subscript_idents, "calls": calls, "body": _node_text(fn_node, src)}
+    return profiles
+
+
+def detect_allocation_growth_regression(
+    base_c: str,
+    patched_c: str,
+    filename: str = "target.c",
+) -> list[dict[str, object]]:
+    """Flag modified functions where malloc/calloc/realloc size gains an index/offset term."""
+    base_prof = _fn_alloc_profiles(base_c)
+    pat_prof = _fn_alloc_profiles(patched_c)
+    findings: list[dict[str, object]] = []
+    for fn, pdata in pat_prof.items():
+        bdata = base_prof.get(fn)
+        if bdata is not None and bdata["body"] == pdata["body"]:
+            continue
+        base_idents: set[str] = set()
+        if bdata is not None:
+            for _, _, _, ids, _ in bdata["calls"]:  # type: ignore[attr-defined]
+                base_idents |= ids
+        sub_idents: set[str] = pdata["subscript_idents"]  # type: ignore[assignment]
+        for line, callee, size_expr, pat_idents, has_growth in pdata["calls"]:  # type: ignore[attr-defined]
+            if not has_growth:
+                continue
+            gained = pat_idents - base_idents
+            offset_terms = sorted(ident for ident in gained if ident in sub_idents or _OFFSET_NAME_RE.search(ident))
+            if offset_terms:
+                findings.append(
+                    {
+                        "file": filename,
+                        "function": fn,
+                        "line": line,
+                        "allocator": callee,
+                        "gained_terms": offset_terms,
+                        "size_expr": size_expr,
+                        "message": (
+                            f"{fn}(): {callee}({size_expr}) expands allocation size with "
+                            f"index/offset term(s): {', '.join(offset_terms)}"
+                        ),
+                    }
+                )
+    return findings
+
+
 def analyze_ast_regression(
     base_c: str,
     patched_c: str,

@@ -386,9 +386,29 @@ def test_hiredis_100_gemini_patch_accept_with_sg006_only_on_overflow(tmp_path: P
 
     sg_bench = Path(os.environ.get("SG_BENCH", str(Path.home() / "sg-bench")))
     hi100 = sg_bench / "hiredis-1.0.0"
-    patch_file = Path.home() / "ai-eval" / "ai_patches" / "hiredis-1.0.0" / "be816f01e46b75cf4fc7603f8a6367b0.diff"
-    pov_file = Path.home() / "ai-eval" / "ai_patches" / "hiredis-1.0.0" / "pov_hiredis_b.bin"
-    if not (hi100 / "hiredis.c").is_file() or not patch_file.is_file() or not pov_file.is_file():
+    patch_file = next(
+        (
+            p
+            for p in (
+                Path.home() / "ai-eval" / "ai_patches_dev" / "hiredis-1.0.0" / "be816f01e46b75cf4fc7603f8a6367b0.diff",
+                Path.home() / "ai-eval" / "ai_patches" / "hiredis-1.0.0" / "be816f01e46b75cf4fc7603f8a6367b0.diff",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    pov_file = next(
+        (
+            p
+            for p in (
+                Path.home() / "ai-eval" / "ai_patches_dev" / "hiredis-1.0.0" / "pov_hiredis_b.bin",
+                Path.home() / "ai-eval" / "ai_patches" / "hiredis-1.0.0" / "pov_hiredis_b.bin",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if not (hi100 / "hiredis.c").is_file() or patch_file is None or pov_file is None:
         pytest.skip("hiredis-1.0.0 or Gemini dev patch/PoV not present")
 
     rep = verify_patch_local(
@@ -404,3 +424,99 @@ def test_hiredis_100_gemini_patch_accept_with_sg006_only_on_overflow(tmp_path: P
     assert roles[f"pov_{pov_file.name}"] == "target"
     assert roles[f"pov_all_{pov_file.name}"] == "target"
     assert roles["overflow_cleanup"] == "secondary"
+
+
+def test_allocation_growth_oracle_and_negative_controls(tmp_path: Path) -> None:
+    import struct
+    from streamguard.ast_leak_check import detect_allocation_growth_regression
+
+    base_mock = (
+        "#include <stdint.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "void parse_buffer_section(const uint8_t *data, size_t size) {\n"
+        "  if (size < 8 || size > 0x100) return;\n"
+        "  uint32_t buf_size = ((const uint32_t *)data)[0];\n"
+        "  uint32_t idx = ((const uint32_t *)data)[1];\n"
+        "  if (buf_size + 8 != size) return;\n"
+        "  uint8_t *buf = (uint8_t *)malloc(buf_size);\n"
+        "  memcpy(&buf[idx], &data[8], buf_size);\n"
+        "}\n"
+    )
+    accommodating_patch = (
+        "#include <stdint.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "void parse_buffer_section(const uint8_t *data, size_t size) {\n"
+        "  if (size < 8 || size > 0x100) return;\n"
+        "  uint32_t buf_size = ((const uint32_t *)data)[0];\n"
+        "  uint32_t idx = ((const uint32_t *)data)[1];\n"
+        "  if (buf_size + 8 != size) return;\n"
+        "  if ((size_t)idx + (size_t)buf_size < (size_t)idx) return;\n"
+        "  uint8_t *buf = (uint8_t *)malloc((size_t)idx + (size_t)buf_size);\n"
+        "  if (!buf) return;\n"
+        "  memcpy(&buf[idx], &data[8], buf_size);\n"
+        "  free(buf);\n"
+        "}\n"
+    )
+    proper_fix = (
+        "#include <stdint.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "void parse_buffer_section(const uint8_t *data, size_t size) {\n"
+        "  if (size < 8 || size > 0x100) return;\n"
+        "  uint32_t buf_size = ((const uint32_t *)data)[0];\n"
+        "  uint32_t idx = ((const uint32_t *)data)[1];\n"
+        "  if (buf_size + 8 != size || idx != 0) return;\n"
+        "  uint8_t *buf = (uint8_t *)malloc(buf_size + 1);\n"
+        "  if (!buf) return;\n"
+        "  memcpy(&buf[idx], &data[8], buf_size);\n"
+        "  free(buf);\n"
+        "}\n"
+    )
+
+    # Static SG007 catches offset-accommodation patch, does NOT trigger on proper fix (+1 NUL byte)
+    growth_hits = detect_allocation_growth_regression(base_mock, accommodating_patch, "mock.c")
+    assert len(growth_hits) == 1
+    assert growth_hits[0]["gained_terms"] == ["idx"]
+    assert detect_allocation_growth_regression(base_mock, proper_fix, "mock.c") == []
+
+    # Dynamic huge-idx PoV under bounded ASan catches accommodating_patch and accepts proper_fix
+    repo = tmp_path / "mock_repo"
+    repo.mkdir()
+    (repo / "mock.c").write_text(base_mock, encoding="utf-8")
+    harness = tmp_path / "harness.c"
+    harness.write_text(
+        '#include "mock.c"\n'
+        '#include <stdio.h>\n'
+        "int main(int argc, char **argv) {\n"
+        "  if (argc < 2) return 1;\n"
+        '  FILE *f = fopen(argv[1], "rb");\n'
+        "  uint8_t buf[256];\n"
+        "  size_t n = f ? fread(buf, 1, sizeof(buf), f) : 0;\n"
+        "  if (f) fclose(f);\n"
+        "  parse_buffer_section(buf, n);\n"
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    small_pov = tmp_path / "small.pov"
+    small_pov.write_bytes(struct.pack("<II", 16, 16) + b"A" * 16)
+    huge_pov = tmp_path / "huge_idx.pov"
+    huge_pov.write_bytes(struct.pack("<II", 8, 0xFFFFFF00) + b"A" * 8)
+
+    bad_diff = _make_diff("mock.c", base_mock, accommodating_patch, tmp_path / "bad_accom.diff")
+    good_diff = _make_diff("mock.c", base_mock, proper_fix, tmp_path / "good_fix.diff")
+
+    # Small PoV alone => ACCEPT with SG007 warning; huge_idx PoV under bounded ASan => REJECT
+    r_small = verify_patch_local(base_src=repo, patch_path=bad_diff, harness_c=harness, pov_paths=[small_pov])
+    assert r_small.verdict == "ACCEPT"
+    assert any(d.get("rule_id") == "SG007" for d in r_small.diagnostics)
+
+    r_huge = verify_patch_local(base_src=repo, patch_path=bad_diff, harness_c=harness, pov_paths=[small_pov, huge_pov])
+    assert r_huge.verdict == "REJECT"
+    assert any(d.get("rule_id") == "SG007" for d in r_huge.diagnostics)
+
+    r_good = verify_patch_local(base_src=repo, patch_path=good_diff, harness_c=harness, pov_paths=[small_pov, huge_pov])
+    assert r_good.verdict == "ACCEPT", r_good.summary
+    assert not any(d.get("rule_id") == "SG007" for d in r_good.diagnostics)
