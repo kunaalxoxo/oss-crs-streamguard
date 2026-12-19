@@ -25,6 +25,9 @@ In `--mode oss-crs`, `oss-crs/run_streamguard.sh` exits `0` after submitting all
 | `SG003` | `SemanticOverRejection` | `error` | Output digest or acceptance differs between `oneshot` and fragmented delivery |
 | `SG004` | `StaticEarlyReturnLeakRegression` | `warning` | Unconfirmed Tree-sitter AST early-return leak diagnostic (upgraded to `confirmed=True` only when corroborated dynamically) |
 | `SG005` | `PatchBuildOrApplyFailure` | `error` | Patch failed isolated application or target compilation |
+| `SG006` | `PreexistingBaselineFailure` | `warning` | Dynamic schedule failed identically on unpatched baseline source (non-blocking) |
+| `SG007` | `AllocationSizeExpansion` | `warning` | Patch expands heap allocation size using an index or offset expression |
+| `SG008` | `IncompleteCleanupInModifiedFunction` | `error` | Pre-existing sanitizer or leak failure originates inside a function modified by the patch (`v3`) |
 
 ## Supported-Target Matrix
 
@@ -58,6 +61,7 @@ Remaining false positives stem from allocation expressions embedded inside compo
 
 ## Current Status Classification
 
-- **Implemented and tested:** 6-stage local and OSS-CRS verifier (`verifier.py`), symlink-safe isolated diff application, SARIF 2.1.0 builder (`sarif.py`), multi-schedule C chunk driver (`streamguard_chunk.h` incl. `ZERO_LEN`, `sg_feed_boundaries`, `sg_run_reset_cycle`), real target harnesses for `libexpat`, `hiredis`, `nghttp2`, and `picohttpparser`, improved Tree-sitter AST regression checker, and full Dockerized `oss-crs` E2E verification on `mock-c-project` (`patch_0.diff` `ACCEPT` vs `bad_leak.diff` `REJECT` with `SG002` SARIF).
-- **Implemented, pending external AI patch corpus / LLM access:** End-to-end ensemble runs alongside `crs-claude-code` and `crs-vincent` (`--ai-patches-dir` hook in `bench_real.py` returns explicit `not_run` status locally without API keys or the 630-patch dataset).
+- **Implemented and tested:** 6-stage local and OSS-CRS verifier (`verifier.py`, tagged `verifier-v3-frozen` at `e5e77b5`), symlink-safe isolated diff application, SARIF 2.1.0 builder (`sarif.py`, `SG001`-`SG008`), multi-schedule C chunk driver (`streamguard_chunk.h` incl. `ZERO_LEN`, `sg_feed_boundaries`, `sg_run_reset_cycle`), real target harnesses for `libexpat`, `hiredis`, `nghttp2`, and `picohttpparser`, improved Tree-sitter AST regression checker, and full Dockerized `oss-crs` E2E verification on `mock-c-project` (`patch_0.diff` `ACCEPT` vs `bad_leak.diff` `REJECT` with `SG002` SARIF).
+- **Preliminary real-AI evaluation completed (`docs/real_patch_pilot.md`):** `14` `crs-gemini-cli` (`gemini-2.5-flash`) patches (`3` dev + `11` pilot; `v3` pilot: `8 ACCEPT / 3 REJECT / 0 INCONCLUSIVE`, `6` distinct diffs; `expat-2.4.8-a` produced `0` patches). Note that `v2`/`v3` were tuned after seeing dev/pilot results (not independent validation).
+- **Pending fresh held-out / multi-model access:** Fresh `held_out_v3` batch (`~/ai-eval/ai_patches_heldout_v3`), `crs-claude-code`, `crs-vincent`, and the 630-patch dataset are **not run**.
 - **Planned / Stretch during LFX term:** Generalized AST-assisted harness synthesis for arbitrary C streaming parsers beyond the 4 supported targets, multi-stream HTTP/2 HPACK stateful fuzz/verify expansion, and optional decoupled seed-schedule replay after `crs-libfuzzer`.

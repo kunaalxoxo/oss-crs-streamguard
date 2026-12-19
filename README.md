@@ -25,11 +25,17 @@ Designed for [OSS-CRS](https://github.com/ossf/oss-crs) (`bug-fixing`).
 
 - `streamguard/verifier.py`: 6-stage verification engine (`verify_patch_local` and `run_oss_crs_verification`)
 - `streamguard/ast_leak_check.py`: Tree-sitter C static early-return leak analyzer and diff classifier
-- `streamguard/sarif.py`: SARIF 2.1.0 report builder (`SG001`-`SG005`) matching `libCRS.sarif`
+- `streamguard/sarif.py`: SARIF 2.1.0 report builder (`SG001`-`SG008`) matching `libCRS.sarif`
 - `streamguard/c_harness/`: `streamguard_chunk.h`, `verify_expat.c`, `verify_hiredis.c`, `verify_nghttp2.c`, `verify_picohttpparser.c`
 - `streamguard/bench_real.py`: Reproducible benchmark separating `historical_upstream`, `synthetic_control`, and `ai_patches` provenance
 - `oss-crs/`: `crs.yaml`, `builder.Dockerfile`, `compile_target`, `streamguard.Dockerfile`, `run_streamguard.sh`
 - `docs/architecture.md`: Detailed design, supported-target matrix, and reproduction commands
+- `docs/real_patch_pilot.md`: Real `crs-gemini-cli` (`gemini-2.5-flash`) dev and pilot evaluation (`v1`/`v2`/`v3`), web search audit, and limits
+- `PRE_PROPOSAL.md`: OSS-CRS LFX Winter 2027 pre-proposal (frozen verifier tag `verifier-v3-frozen` at `e5e77b5`)
+
+## Real LLM Patch Evaluation (`verifier-v3-frozen`)
+
+Evaluated `14` real `crs-gemini-cli` (`gemini-2.5-flash`) patches across dev (`3` patches: `2 ACCEPT / 1 REJECT`) and pilot (`17` runs, `3` unrun due to RPD quota, `11` patches, `6` timeouts, `6` distinct diffs: `8 ACCEPT / 3 REJECT / 0 INCONCLUSIVE` under `v3`). See [`docs/real_patch_pilot.md`](docs/real_patch_pilot.md) for full `v1`/`v2`/`v3` tables, web search audit, and caveats: `v2`/`v3` (`SG008`) were designed after inspecting pilot/dev patches (not independent validation), `expat-2.4.8-a` produced `0` patches, `held_out_v3` is not run yet, and `ACCEPT` does not prove patch correctness.
 
 ## Quick Verification
 
