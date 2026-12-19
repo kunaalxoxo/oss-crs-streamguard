@@ -37,6 +37,11 @@ RULE_DEFINITIONS: dict[str, dict[str, str]] = {
         "shortDescription": "Candidate patch failed isolated application or target build",
         "defaultLevel": "error",
     },
+    "SG006": {
+        "name": "PreexistingBaselineFailure",
+        "shortDescription": "Dynamic schedule failed identically on unpatched baseline source (non-blocking)",
+        "defaultLevel": "warning",
+    },
 }
 
 

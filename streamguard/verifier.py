@@ -131,6 +131,74 @@ def _classify_sanitizer_output(stderr: str) -> str | None:
     return None
 
 
+_WRAPPER_FRAME_PREFIXES = (
+    "__interceptor_",
+    "MemcmpInterceptor",
+    "__asan_",
+    "__lsan_",
+    "__ubsan_",
+    "__sanitizer_",
+    "fuzzer::",
+    "__assert_fail",
+    "abort",
+    "raise",
+    "pthread_kill",
+    "malloc",
+    "calloc",
+    "realloc",
+)
+
+
+def _failure_signature(stderr: str, exit_code: int, san_kind: str | None) -> dict[str, Any]:
+    """Extract normalized failure signature (sanitizer, top frame, leak bytes, exit code)."""
+    frames = [m.group(1) for m in re.finditer(r"^\s*#\d+\s+0x[0-9a-fA-F]+\s+in\s+([^\s(]+)", stderr, re.MULTILINE)]
+    top_frame = next((f for f in frames if not f.startswith(_WRAPPER_FRAME_PREFIXES)), frames[0] if frames else None)
+    if top_frame is None:
+        ub = re.search(r":\d+:\d+:\s+runtime error:\s+([^\n:]+)", stderr)
+        if ub:
+            top_frame = f"ubsan:{ub.group(1).strip()[:60]}"
+
+    leak_matches = [int(x) for x in re.findall(r"(?:Direct|Indirect)\s+leak\s+of\s+(\d+)\s+byte", stderr)]
+    if leak_matches:
+        leak_bytes: int | None = sum(leak_matches)
+    else:
+        summary_m = re.search(r"SUMMARY:\s*AddressSanitizer:\s*(\d+)\s+byte\(s\)\s+leaked", stderr)
+        leak_bytes = int(summary_m.group(1)) if summary_m else None
+
+    return {
+        "sanitizer": san_kind,
+        "top_frame": top_frame,
+        "leak_bytes": leak_bytes,
+        "exit_code": exit_code,
+    }
+
+
+def _is_new_or_worse_failure(
+    baseline_entry: dict[str, Any] | None,
+    patched_entry: dict[str, Any],
+) -> tuple[bool, str]:
+    """Compare a failed patched check against its unpatched baseline counterpart."""
+    if baseline_entry is None or baseline_entry.get("status") == "pass":
+        return True, "new_failure_passed_on_baseline"
+    b_sig = baseline_entry.get("signature") or {}
+    p_sig = patched_entry.get("signature") or {}
+    if p_sig.get("sanitizer") != b_sig.get("sanitizer"):
+        return True, f"different_sanitizer({b_sig.get('sanitizer')}->{p_sig.get('sanitizer')})"
+    if p_sig.get("top_frame") != b_sig.get("top_frame"):
+        return True, f"different_top_frame({b_sig.get('top_frame')}->{p_sig.get('top_frame')})"
+    b_leak = b_sig.get("leak_bytes")
+    p_leak = p_sig.get("leak_bytes")
+    if p_leak is not None and (b_leak is None or p_leak > b_leak):
+        return True, f"larger_leak({b_leak}->{p_leak})"
+    if (
+        p_sig.get("sanitizer") is None
+        and p_sig.get("top_frame") is None
+        and p_sig.get("exit_code") != b_sig.get("exit_code")
+    ):
+        return True, f"different_exit_code({b_sig.get('exit_code')}->{p_sig.get('exit_code')})"
+    return False, "identical_preexisting_failure"
+
+
 def _resolve_patch_source_root(base_src: Path, changed_files: list[str]) -> Path:
     """Resolve the repository root inside an OSS-CRS downloaded /src bundle."""
     if not changed_files or not base_src.is_dir():
@@ -398,6 +466,29 @@ def _build_target_harness(
     return bin_path, {"status": "pass", "binary": str(bin_path), "binary_sha256": _sha256_bytes(bin_path.read_bytes())}
 
 
+_DEFAULT_EMBEDDED_TARGET_SCHEDULES: dict[str, set[str]] = {
+    "libexpat": {"chunked_default_boundary"},
+    "hiredis": {"overflow_cleanup"},
+}
+
+
+def _schedule_role(
+    sched_name: str,
+    *,
+    has_povs: bool,
+    target_bug_set: set[str] | None,
+    detected: str | None,
+) -> Literal["target", "secondary"]:
+    """Classify a schedule as a mandatory target-bug check or a secondary baseline-relative check."""
+    if sched_name.startswith(("pov_", "pov_all_", "chunked_pov_")):
+        return "target"
+    if target_bug_set is not None and sched_name in target_bug_set:
+        return "target"
+    if target_bug_set is None and not has_povs and sched_name in _DEFAULT_EMBEDDED_TARGET_SCHEDULES.get(detected or "", ()):
+        return "target"
+    return "secondary"
+
+
 def _default_schedules_for_target(target_kind: str, pov_files: list[Path]) -> list[tuple[str, list[str], str]]:
     """Return list of (stage_name, argv, defect_class) for a supported target."""
     if target_kind == "libexpat":
@@ -408,6 +499,7 @@ def _default_schedules_for_target(target_kind: str, pov_files: list[Path]) -> li
         ]
         for idx, pov in enumerate(pov_files):
             runs.insert(idx, (f"pov_{pov.name}", ["pov", str(pov)], "pov_reproduction"))
+            runs.append((f"pov_all_{pov.name}", ["pov_all", str(pov)], "chunk_boundary_crash"))
             runs.append((f"chunked_pov_{pov.name}", ["chunked_pov", str(pov)], "chunk_boundary_crash"))
         return runs
     if target_kind == "hiredis":
@@ -419,6 +511,7 @@ def _default_schedules_for_target(target_kind: str, pov_files: list[Path]) -> li
         ]
         for idx, pov in enumerate(pov_files):
             runs.insert(idx, (f"pov_{pov.name}", ["pov", str(pov)], "pov_reproduction"))
+            runs.append((f"pov_all_{pov.name}", ["pov_all", str(pov)], "chunk_boundary_crash"))
         return runs
     if target_kind == "nghttp2":
         return [
@@ -435,6 +528,88 @@ def _default_schedules_for_target(target_kind: str, pov_files: list[Path]) -> li
     return []
 
 
+def _build_harness_binary(
+    *,
+    harness_c: Path | None,
+    detected: str | None,
+    src_dir: Path,
+    out_dir: Path,
+    sanitizer: str,
+    extra_compile_args: list[str] | None,
+) -> tuple[Path | None, dict[str, Any]]:
+    """Build either a custom C harness or a target-linked verification binary."""
+    if harness_c is not None:
+        bin_path = out_dir / "custom_harness"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        san_flags = SANITIZER_FLAGS.get(sanitizer, SANITIZER_FLAGS["address"])
+        try:
+            cc = run_cmd(
+                [
+                    "clang",
+                    "-O1",
+                    "-g",
+                    "-fno-omit-frame-pointer",
+                    *san_flags,
+                    f"-I{HARNESS_DIR}",
+                    f"-I{src_dir}",
+                    str(harness_c),
+                    *(extra_compile_args or []),
+                    "-o",
+                    str(bin_path),
+                ],
+                cwd=out_dir,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return None, {"status": "inconclusive", "reason": "compile_timeout"}
+        except FileNotFoundError as exc:
+            return None, {"status": "inconclusive", "reason": f"compiler_missing: {exc}"}
+        if cc.returncode != 0:
+            return None, {"status": "reject", "reason": "build_failed", "stderr_tail": cc.stderr[-2000:]}
+        return bin_path, {"status": "pass", "binary": str(bin_path), "binary_sha256": _sha256_bytes(bin_path.read_bytes())}
+
+    assert detected is not None
+    return _build_target_harness(
+        target_kind=detected,
+        src_dir=src_dir,
+        out_dir=out_dir,
+        sanitizer=sanitizer,
+        extra_compile_args=extra_compile_args,
+    )
+
+
+def _execute_schedule_runs(
+    bin_path: Path,
+    cwd: Path,
+    schedule_runs: list[tuple[str, list[str], str]],
+    timeout_sec: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Execute dynamic schedules against a compiled harness binary."""
+    runs: list[dict[str, Any]] = []
+    for sched_name, argv, defect_class in schedule_runs:
+        try:
+            proc = run_cmd([str(bin_path), *argv], cwd=cwd, timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            runs.append({"schedule": sched_name, "argv": argv, "defect_class": defect_class, "status": "timeout", "exit_code": 124})
+            return runs, True
+
+        san_kind = _classify_sanitizer_output(proc.stderr)
+        failed = proc.returncode != 0 or san_kind is not None
+        entry: dict[str, Any] = {
+            "schedule": sched_name,
+            "argv": argv,
+            "defect_class": defect_class,
+            "exit_code": proc.returncode,
+            "sanitizer": san_kind,
+            "status": "fail" if failed else "pass",
+            "stderr_tail": proc.stderr[-1500:] if proc.stderr else "",
+        }
+        if failed:
+            entry["signature"] = _failure_signature(proc.stderr, proc.returncode, san_kind)
+        runs.append(entry)
+    return runs, False
+
+
 def verify_patch_local(
     *,
     base_src: Path,
@@ -447,6 +622,7 @@ def verify_patch_local(
     strict_ast_reject: bool = False,
     timeout_sec: float = 30.0,
     schedules: list[tuple[str, list[str], str]] | None = None,
+    target_bug_schedules: list[str] | set[str] | None = None,
 ) -> VerificationReport:
     """Execute the full 6-stage verification pipeline against an isolated source tree."""
     t0 = time.monotonic()
@@ -523,61 +699,92 @@ def verify_patch_local(
                 elapsed_sec=round(time.monotonic() - t0, 3),
             )
 
-        # Compile patched target harness cleanly in isolated dir
-        if harness_c is not None:
-            bin_path = build_dir / "custom_harness"
-            build_dir.mkdir(parents=True, exist_ok=True)
-            san_flags = SANITIZER_FLAGS.get(sanitizer, SANITIZER_FLAGS["address"])
-            try:
-                cc = run_cmd(
-                    [
-                        "clang",
-                        "-O1",
-                        "-g",
-                        "-fno-omit-frame-pointer",
-                        *san_flags,
-                        f"-I{HARNESS_DIR}",
-                        f"-I{work_src}",
-                        str(harness_c),
-                        *(extra_compile_args or []),
-                        "-o",
-                        str(bin_path),
-                    ],
-                    cwd=build_dir,
-                    timeout=120,
-                )
-            except subprocess.TimeoutExpired:
-                return VerificationReport(
-                    verdict="INCONCLUSIVE",
-                    summary="Build timed out compiling custom harness",
-                    provenance=provenance,
-                    stages={"stage_a_patch": stage_a, "stage_b_ast": stage_b},
-                    diagnostics=diagnostics,
-                    elapsed_sec=round(time.monotonic() - t0, 3),
-                )
-            if cc.returncode != 0:
-                build_stage: dict[str, Any] = {"status": "reject", "reason": "build_failed", "stderr_tail": cc.stderr[-2000:]}
-                bin_path_opt: Path | None = None
-            else:
-                build_stage = {"status": "pass", "binary": str(bin_path), "binary_sha256": _sha256_bytes(bin_path.read_bytes())}
-                bin_path_opt = bin_path
-        else:
-            assert detected is not None
-            bin_path_opt, build_stage = _build_target_harness(
-                target_kind=detected,
-                src_dir=work_src,
-                out_dir=build_dir,
-                sanitizer=sanitizer,
-                extra_compile_args=extra_compile_args,
+        # Compile & run baseline unpatched source first, then patched source
+        base_build_dir = tmp / "baseline_build"
+        base_bin_opt, base_build_stage = _build_harness_binary(
+            harness_c=harness_c,
+            detected=detected,
+            src_dir=base_root,
+            out_dir=base_build_dir,
+            sanitizer=sanitizer,
+            extra_compile_args=extra_compile_args,
+        )
+        if base_bin_opt is None:
+            return VerificationReport(
+                verdict="INCONCLUSIVE",
+                summary=f"Baseline build failed: {base_build_stage['reason']}",
+                provenance=provenance,
+                stages={"stage_a_patch": stage_a, "stage_b_ast": stage_b, "stage_c_baseline": {"build": base_build_stage}},
+                diagnostics=diagnostics,
+                elapsed_sec=round(time.monotonic() - t0, 3),
             )
 
+        provenance["baseline_binary_sha256"] = base_build_stage["binary_sha256"]
+        schedule_runs = schedules if schedules is not None else (
+            _default_schedules_for_target(detected or "", pov_list)
+            or (
+                [(f"pov_{p.name}", [str(p)], "pov_reproduction") for p in pov_list]
+                if harness_c is not None and pov_list
+                else ([("custom_default", [], "functional")] if harness_c is not None else [])
+            )
+        )
+        if not schedule_runs:
+            return VerificationReport(
+                verdict="INCONCLUSIVE",
+                summary="No verification schedules configured for custom harness",
+                provenance=provenance,
+                stages={"stage_a_patch": stage_a, "stage_b_ast": stage_b, "stage_c_baseline": {"build": base_build_stage}},
+                diagnostics=diagnostics,
+                elapsed_sec=round(time.monotonic() - t0, 3),
+            )
+
+        target_bug_set = set(target_bug_schedules) if target_bug_schedules is not None else None
+        role_by_sched = {
+            s[0]: _schedule_role(
+                s[0],
+                has_povs=bool(pov_list),
+                target_bug_set=target_bug_set,
+                detected=detected,
+            )
+            for s in schedule_runs
+        }
+
+        provenance["schedules"] = [s[0] for s in schedule_runs]
+        base_runs, base_timeout = _execute_schedule_runs(base_bin_opt, base_build_dir, schedule_runs, timeout_sec)
+        for r in base_runs:
+            r["role"] = role_by_sched.get(r["schedule"], "secondary")
+        baseline_stage = {"build": base_build_stage, "runs": base_runs}
+        if base_timeout:
+            return VerificationReport(
+                verdict="INCONCLUSIVE",
+                summary="Baseline dynamic schedule timed out; refusing to accept incomplete verification",
+                provenance=provenance,
+                stages={
+                    "stage_a_patch": stage_a,
+                    "stage_b_ast": stage_b,
+                    "stage_c_baseline": baseline_stage,
+                    "stage_c_sanitizer": {"runs": base_runs},
+                },
+                diagnostics=diagnostics,
+                elapsed_sec=round(time.monotonic() - t0, 3),
+            )
+
+        # Compile patched target harness cleanly in isolated dir
+        bin_path_opt, build_stage = _build_harness_binary(
+            harness_c=harness_c,
+            detected=detected,
+            src_dir=work_src,
+            out_dir=build_dir,
+            sanitizer=sanitizer,
+            extra_compile_args=extra_compile_args,
+        )
         if bin_path_opt is None:
             v: Verdict = "REJECT" if build_stage["status"] == "reject" else "INCONCLUSIVE"
             return VerificationReport(
                 verdict=v,
                 summary=f"Patched build failed: {build_stage['reason']}",
                 provenance=provenance,
-                stages={"stage_a_patch": stage_a, "stage_b_ast": stage_b, "stage_c_build": build_stage},
+                stages={"stage_a_patch": stage_a, "stage_b_ast": stage_b, "stage_c_baseline": baseline_stage, "stage_c_build": build_stage},
                 diagnostics=diagnostics,
                 confirmed_defects=[
                     {
@@ -595,69 +802,75 @@ def verify_patch_local(
             )
 
         provenance["rebuilt_binary_sha256"] = build_stage["binary_sha256"]
-        schedule_runs = schedules if schedules is not None else (
-            _default_schedules_for_target(detected or "", pov_list)
-            or (
-                [(f"pov_{p.name}", [str(p)], "pov_reproduction") for p in pov_list]
-                if harness_c is not None and pov_list
-                else ([("custom_default", [], "functional")] if harness_c is not None else [])
-            )
-        )
-        if not schedule_runs:
-            return VerificationReport(
-                verdict="INCONCLUSIVE",
-                summary="No verification schedules configured for custom harness",
-                provenance=provenance,
-                stages={"stage_a_patch": stage_a, "stage_b_ast": stage_b, "stage_c_build": build_stage},
-                diagnostics=diagnostics,
-                elapsed_sec=round(time.monotonic() - t0, 3),
-            )
+        pat_runs, had_timeout = _execute_schedule_runs(bin_path_opt, build_dir, schedule_runs, timeout_sec)
+        base_by_sched = {r["schedule"]: r for r in base_runs}
 
-        provenance["schedules"] = [s[0] for s in schedule_runs]
         c_results: list[dict[str, Any]] = []
         d_results: list[dict[str, Any]] = []
         e_results: list[dict[str, Any]] = []
         confirmed: list[dict[str, Any]] = []
-        had_timeout = False
+        comparison_rows: list[dict[str, Any]] = []
 
-        for sched_name, argv, defect_class in schedule_runs:
-            try:
-                proc = run_cmd([str(bin_path_opt), *argv], cwd=build_dir, timeout=timeout_sec)
-            except subprocess.TimeoutExpired:
-                had_timeout = True
-                c_results.append({"schedule": sched_name, "status": "timeout", "exit_code": 124})
-                break
-
-            san_kind = _classify_sanitizer_output(proc.stderr)
-            entry: dict[str, Any] = {
+        for entry in pat_runs:
+            sched_name = entry["schedule"]
+            defect_class = entry["defect_class"]
+            role = role_by_sched.get(sched_name, "secondary")
+            entry["role"] = role
+            base_entry = base_by_sched.get(sched_name)
+            comp_row: dict[str, Any] = {
                 "schedule": sched_name,
-                "argv": argv,
-                "exit_code": proc.returncode,
-                "sanitizer": san_kind,
-                "stderr_tail": proc.stderr[-1500:] if proc.stderr else "",
+                "role": role,
+                "baseline_status": base_entry.get("status") if base_entry else None,
+                "patched_status": entry.get("status"),
+                "baseline_signature": base_entry.get("signature") if base_entry else None,
+                "patched_signature": entry.get("signature"),
             }
-            if proc.returncode != 0 or san_kind is not None:
-                entry["status"] = "fail"
-                if san_kind == "leak_sanitizer":
-                    rule_id = "SG002"
-                elif defect_class == "semantic_over_reject":
-                    rule_id = "SG003"
+            if entry["status"] == "fail":
+                if role == "target":
+                    is_worse = True
+                    _, raw_reason = _is_new_or_worse_failure(base_entry, entry)
+                    comp_reason = "target_bug_check_failed" if raw_reason == "identical_preexisting_failure" else raw_reason
                 else:
-                    rule_id = "SG001"
-                confirmed.append(
-                    {
-                        "rule_id": rule_id,
-                        "defect_class": san_kind or defect_class,
-                        "schedule": sched_name,
-                        "file": stage_a["changed_files"][0],
-                        "function": stage_b["changed_functions"][0] if stage_b["changed_functions"] else "",
-                        "line": 1,
-                        "message": f"Schedule '{sched_name}' failed (exit={proc.returncode}, sanitizer={san_kind}): {proc.stderr[-400:].strip()}",
-                        "pov_path": argv[1] if len(argv) > 1 and Path(argv[1]).is_file() else None,
-                    }
-                )
+                    is_worse, comp_reason = _is_new_or_worse_failure(base_entry, entry)
+                comp_row["comparison"] = comp_reason
+                entry["baseline_comparison"] = comp_reason
+                san_kind = entry.get("sanitizer")
+                if is_worse:
+                    if san_kind == "leak_sanitizer":
+                        rule_id = "SG002"
+                    elif defect_class == "semantic_over_reject":
+                        rule_id = "SG003"
+                    else:
+                        rule_id = "SG001"
+                    confirmed.append(
+                        {
+                            "rule_id": rule_id,
+                            "defect_class": san_kind or defect_class,
+                            "schedule": sched_name,
+                            "file": stage_a["changed_files"][0],
+                            "function": stage_b["changed_functions"][0] if stage_b["changed_functions"] else "",
+                            "line": 1,
+                            "message": f"Schedule '{sched_name}' failed ({comp_reason}, exit={entry['exit_code']}, sanitizer={san_kind}): {entry['stderr_tail'][-400:].strip()}",
+                            "pov_path": entry["argv"][1] if len(entry["argv"]) > 1 and Path(entry["argv"][1]).is_file() else None,
+                        }
+                    )
+                else:
+                    diagnostics.append(
+                        {
+                            "rule_id": "SG006",
+                            "defect_class": "preexisting_baseline_failure",
+                            "schedule": sched_name,
+                            "file": stage_a["changed_files"][0],
+                            "function": stage_b["changed_functions"][0] if stage_b["changed_functions"] else "",
+                            "line": 1,
+                            "status": "preexisting",
+                            "confirmed": False,
+                            "message": f"Pre-existing failure on '{sched_name}' matches unpatched baseline ({comp_reason}, exit={entry['exit_code']}, sanitizer={san_kind})",
+                        }
+                    )
             else:
-                entry["status"] = "pass"
+                comp_row["comparison"] = "pass"
+            comparison_rows.append(comp_row)
 
             if defect_class == "semantic_over_reject":
                 e_results.append(entry)
@@ -667,11 +880,14 @@ def verify_patch_local(
             else:
                 c_results.append(entry)
 
+        provenance["baseline_vs_patched"] = comparison_rows
+
         # Upgrade any matching static AST regression to confirmed if dynamic LSan failed!
         if any(d.get("defect_class") == "leak_sanitizer" for d in confirmed):
             for diag in diagnostics:
-                diag["confirmed"] = True
-                diag["status"] = "confirmed_leak"
+                if diag.get("rule_id") == "SG004":
+                    diag["confirmed"] = True
+                    diag["status"] = "confirmed_leak"
 
         if had_timeout:
             verdict = "INCONCLUSIVE"
@@ -679,14 +895,21 @@ def verify_patch_local(
         elif confirmed:
             verdict = "REJECT"
             summary = f"Rejected on {confirmed[0]['schedule']} ({confirmed[0]['defect_class']})"
-        elif strict_ast_reject and diagnostics:
+        elif strict_ast_reject and any(d.get("rule_id") == "SG004" for d in diagnostics):
+            first_ast = next(d for d in diagnostics if d.get("rule_id") == "SG004")
             verdict = "REJECT"
-            summary = f"Rejected on strict AST cleanup regression ({diagnostics[0]['file']}:{diagnostics[0]['line']})"
+            summary = f"Rejected on strict AST cleanup regression ({first_ast['file']}:{first_ast['line']})"
         else:
             verdict = "ACCEPT"
-            summary = (
-                f"Accepted across {len(c_results)} sanitizer/incremental/differential schedules"
-                + (f" ({len(diagnostics)} unconfirmed AST warnings)" if diagnostics else "")
+            pre_cnt = sum(1 for d in diagnostics if d.get("rule_id") == "SG006")
+            ast_cnt = sum(1 for d in diagnostics if d.get("rule_id") == "SG004")
+            notes: list[str] = []
+            if pre_cnt:
+                notes.append(f"{pre_cnt} SG006 pre-existing warnings")
+            if ast_cnt:
+                notes.append(f"{ast_cnt} unconfirmed AST warnings")
+            summary = f"Accepted across {len(c_results)} sanitizer/incremental/differential schedules" + (
+                f" ({', '.join(notes)})" if notes else ""
             )
 
         return VerificationReport(
@@ -696,6 +919,7 @@ def verify_patch_local(
             stages={
                 "stage_a_patch": stage_a,
                 "stage_b_ast": stage_b,
+                "stage_c_baseline": baseline_stage,
                 "stage_c_build": build_stage,
                 "stage_c_sanitizer": {"runs": c_results},
                 "stage_d_incremental": {"runs": d_results},
@@ -822,10 +1046,14 @@ def _sarif_from_report(report: VerificationReport, sarif_path: Path) -> Path:
                 function_name=str(w.get("function") or "") or None,
                 start_line=int(w.get("line", 1)),
                 source_revision=rev,
-                discovery_method="streamguard_tree_sitter_ast_diff",
-                verification_schedule="static_diff",
+                discovery_method=(
+                    "streamguard_baseline_comparison"
+                    if w.get("rule_id") == "SG006"
+                    else "streamguard_tree_sitter_ast_diff"
+                ),
+                verification_schedule=str(w.get("schedule") or "static_diff"),
                 evidence=str(w.get("message", "")),
-                severity="medium",
+                severity="low" if w.get("rule_id") == "SG006" else "medium",
                 confirmed=False,
             )
         )

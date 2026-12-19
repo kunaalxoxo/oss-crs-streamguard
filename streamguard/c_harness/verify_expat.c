@@ -151,6 +151,29 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(mode, "pov_all") == 0 && argc > 2) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        if (read_file_bytes(argv[2], &buf, &len) != 0) return 3;
+        const sg_schedule_t scheds[] = {
+            SG_SCHED_ONESHOT, SG_SCHED_1BYTE, SG_SCHED_2BYTE, SG_SCHED_3BYTE,
+            SG_SCHED_DELIM, SG_SCHED_ZERO_LEN, SG_SCHED_ABORT_HALF,
+        };
+        ExpatVerifyCtx out;
+        for (size_t i = 0; i < sizeof(scheds) / sizeof(scheds[0]); i++) {
+            (void)run_expat_sched(scheds[i], buf, len, 1, &out);
+        }
+        XML_Parser p = XML_ParserCreate(NULL);
+        if (p) {
+            const char *valid = "<a><b/></a>";
+            init_expat_ctx(&out, p, 1);
+            (void)sg_run_reset_cycle(buf, len, (const uint8_t *)valid, strlen(valid), feed_cb, reset_cb, &out);
+            XML_ParserFree(p);
+        }
+        free(buf);
+        return 0;
+    }
+
     if (strcmp(mode, "chunked_pov") == 0) {
         uint8_t *buf = NULL;
         size_t len = 0;

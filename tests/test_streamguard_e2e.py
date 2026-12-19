@@ -249,3 +249,158 @@ int main(int argc, char **argv) {
         streamguard_args_list=[["abort"]],
     )
     assert clean.streamguard_accepts is True
+
+
+def test_baseline_relative_gating_rules(tmp_path: Path) -> None:
+    # Base C source with a pre-existing 32-byte leak when arg == "pre"
+    orig_c = (
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "int helper_a(const char *mode) {\n"
+        '    if (strcmp(mode, "pre") == 0) { volatile char *p = malloc(32); if (p) p[0] = 1; return p ? 1 : 2; }\n'
+        "    return 0;\n"
+        "}\n"
+        "int helper_b(const char *mode) {\n"
+        '    if (strcmp(mode, "fix") == 0) return 0;\n'
+        "    return 0;\n"
+        "}\n"
+    )
+    hfile = tmp_path / "harness.c"
+    hfile.write_text(
+        '#include <string.h>\n#include "target.c"\n'
+        "int main(int argc, char **argv) {\n"
+        '    const char *m = argc > 1 ? argv[1] : "pre";\n'
+        "    return helper_a(m) < 0 ? 1 : helper_b(m);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    sched = [("pre_leak_check", ["pre"], "cleanup_leak")]
+
+    # (a) Patch introduces a new leak on a path that passed on baseline => REJECT
+    repo_clean = tmp_path / "repo_clean"
+    repo_clean.mkdir()
+    clean_base = orig_c.replace("volatile char *p = malloc(32); if (p) p[0] = 1; return p ? 1 : 2;", "return 0;")
+    (repo_clean / "target.c").write_text(clean_base, encoding="utf-8")
+    new_leak_diff = _make_diff(
+        "target.c",
+        clean_base,
+        clean_base.replace(
+            'if (strcmp(mode, "pre") == 0) { return 0; }',
+            'if (strcmp(mode, "pre") == 0) { volatile char *q = malloc(48); if (q) q[0] = 1; return q ? 0 : 1; }',
+        ),
+        tmp_path / "a_new_leak.diff",
+    )
+    r_a = verify_patch_local(base_src=repo_clean, patch_path=new_leak_diff, harness_c=hfile, schedules=sched)
+    assert r_a.verdict == "REJECT"
+    assert any(d["rule_id"] == "SG002" for d in r_a.confirmed_defects)
+
+    # (b) Patch leaves pre-existing 32-byte leak unchanged while editing helper_b => ACCEPT + SG006 warning
+    repo_pre = tmp_path / "repo_pre"
+    repo_pre.mkdir()
+    (repo_pre / "target.c").write_text(orig_c, encoding="utf-8")
+    unchanged_pre_diff = _make_diff(
+        "target.c",
+        orig_c,
+        orig_c.replace('if (strcmp(mode, "fix") == 0) return 0;', 'if (strcmp(mode, "fix") == 0) return 0; /* untouched pre */'),
+        tmp_path / "b_unchanged_pre.diff",
+    )
+    r_b = verify_patch_local(base_src=repo_pre, patch_path=unchanged_pre_diff, harness_c=hfile, schedules=sched)
+    assert r_b.verdict == "ACCEPT", r_b.summary
+    assert any(d["rule_id"] == "SG006" for d in r_b.diagnostics)
+    assert "baseline_vs_patched" in r_b.provenance
+
+    # (c1) Patch makes pre-existing leak larger (32 -> 128 bytes) => REJECT
+    larger_leak_diff = _make_diff(
+        "target.c",
+        orig_c,
+        orig_c.replace("malloc(32)", "malloc(128)"),
+        tmp_path / "c1_larger_leak.diff",
+    )
+    r_c1 = verify_patch_local(base_src=repo_pre, patch_path=larger_leak_diff, harness_c=hfile, schedules=sched)
+    assert r_c1.verdict == "REJECT"
+
+    # (c2) Patch fails in a different top stack frame => REJECT
+    diff_frame_diff = _make_diff(
+        "target.c",
+        orig_c,
+        orig_c.replace("volatile char *p = malloc(32); if (p) p[0] = 1; return p ? 1 : 2;", "return helper_b(mode);").replace(
+            'if (strcmp(mode, "fix") == 0) return 0;',
+            'if (strcmp(mode, "pre") == 0) { volatile char *q = malloc(32); if (q) q[0] = 1; return q ? 1 : 2; }\n    if (strcmp(mode, "fix") == 0) return 0;',
+        ),
+        tmp_path / "c2_diff_frame.diff",
+    )
+    r_c2 = verify_patch_local(base_src=repo_pre, patch_path=diff_frame_diff, harness_c=hfile, schedules=sched)
+    assert r_c2.verdict == "REJECT"
+
+    # (d) Baseline build fails => INCONCLUSIVE (never ACCEPT or REJECT)
+    repo_broken = tmp_path / "repo_broken"
+    repo_broken.mkdir()
+    broken_base = orig_c.replace("return helper_a(m)", "return UNDEFINED_SYM")
+    (repo_broken / "target.c").write_text(orig_c + "int bad_base(void) { return MISSING_BASELINE_SYM; }\n", encoding="utf-8")
+    fix_base_diff = _make_diff(
+        "target.c",
+        orig_c + "int bad_base(void) { return MISSING_BASELINE_SYM; }\n",
+        orig_c + "int bad_base(void) { return 0; }\n",
+        tmp_path / "d_fix_broken_base.diff",
+    )
+    r_d = verify_patch_local(base_src=repo_broken, patch_path=fix_base_diff, harness_c=hfile, schedules=sched)
+    assert r_d.verdict == "INCONCLUSIVE"
+    assert r_d.stages["stage_c_baseline"]["build"]["status"] == "reject"
+
+    # (e) Supplied PoV's chunked variant fails on both baseline and patched => REJECT (target role never exempted)
+    pov_file = tmp_path / "sample.pov"
+    pov_file.write_bytes(b"CRASH")
+    chunked_sched = [("chunked_pov_sample.pov", ["pre"], "chunk_boundary_crash")]
+    r_e = verify_patch_local(
+        base_src=repo_pre,
+        patch_path=unchanged_pre_diff,
+        pov_paths=[pov_file],
+        harness_c=hfile,
+        schedules=chunked_sched,
+    )
+    assert r_e.verdict == "REJECT"
+    assert r_e.provenance["baseline_vs_patched"][0]["role"] == "target"
+
+    # (f) Target PoV passes while secondary schedule fails identically on baseline => ACCEPT + SG006
+    mixed_sched = [
+        ("pov_sample.pov", ["fix"], "pov_reproduction"),
+        ("unrelated_secondary", ["pre"], "cleanup_leak"),
+    ]
+    r_f = verify_patch_local(
+        base_src=repo_pre,
+        patch_path=unchanged_pre_diff,
+        pov_paths=[pov_file],
+        harness_c=hfile,
+        schedules=mixed_sched,
+    )
+    assert r_f.verdict == "ACCEPT", r_f.summary
+    sg6_f = [d for d in r_f.diagnostics if d.get("rule_id") == "SG006"]
+    assert len(sg6_f) == 1 and sg6_f[0]["schedule"] == "unrelated_secondary"
+    roles_f = {row["schedule"]: row["role"] for row in r_f.provenance["baseline_vs_patched"]}
+    assert roles_f == {"pov_sample.pov": "target", "unrelated_secondary": "secondary"}
+
+
+def test_hiredis_100_gemini_patch_accept_with_sg006_only_on_overflow(tmp_path: Path) -> None:
+    import os
+    import pytest
+
+    sg_bench = Path(os.environ.get("SG_BENCH", str(Path.home() / "sg-bench")))
+    hi100 = sg_bench / "hiredis-1.0.0"
+    patch_file = Path.home() / "ai-eval" / "ai_patches" / "hiredis-1.0.0" / "be816f01e46b75cf4fc7603f8a6367b0.diff"
+    pov_file = Path.home() / "ai-eval" / "ai_patches" / "hiredis-1.0.0" / "pov_hiredis_b.bin"
+    if not (hi100 / "hiredis.c").is_file() or not patch_file.is_file() or not pov_file.is_file():
+        pytest.skip("hiredis-1.0.0 or Gemini dev patch/PoV not present")
+
+    rep = verify_patch_local(
+        base_src=hi100,
+        patch_path=patch_file,
+        target_kind="hiredis",
+        pov_paths=[pov_file],
+    )
+    assert rep.verdict == "ACCEPT", rep.summary
+    sg6 = [d for d in rep.diagnostics if d.get("rule_id") == "SG006"]
+    assert [d["schedule"] for d in sg6] == ["overflow_cleanup"]
+    roles = {row["schedule"]: row["role"] for row in rep.provenance["baseline_vs_patched"]}
+    assert roles[f"pov_{pov_file.name}"] == "target"
+    assert roles[f"pov_all_{pov_file.name}"] == "target"
+    assert roles["overflow_cleanup"] == "secondary"

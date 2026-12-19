@@ -74,6 +74,7 @@ def _run_case(
     pov_paths: list[Path] | None = None,
     harness_c: Path | None = None,
     extra_compile_args: list[str] | None = None,
+    target_bug_schedules: list[str] | set[str] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     patch_path = tmp / f"{name.replace('/', '_')}.diff"
@@ -87,6 +88,7 @@ def _run_case(
         harness_c=harness_c,
         extra_compile_args=extra_compile_args,
         sanitizer="address",
+        target_bug_schedules=target_bug_schedules,
     )
     sarif_doc = build_sarif_log(
         [
@@ -125,7 +127,8 @@ def _run_case(
         "verdict": report.verdict,
         "matches_expected": (report.verdict == expected_verdict) if expected_verdict is not None else None,
         "naive_oneshot_accepts": naive_ok,
-        "ast_new_regressions": len(report.diagnostics),
+        "ast_new_regressions": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG004"),
+        "sg006_warnings": sum(1 for d in report.diagnostics if d.get("rule_id") == "SG006"),
         "confirmed_defects": [d.get("defect_class") for d in report.confirmed_defects],
         "schedule_results": stage_runs,
         "sarif_results": len(sarif_doc["runs"][0]["results"]),
@@ -226,6 +229,8 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
 
         harness_c = _resolve_optional_path(meta.get("harness_c"), pfile.parent, ai_patches_dir, bench_root)
         extra_args = [str(a) for a in meta.get("extra_compile_args", [])] or None
+        raw_tbs = meta.get("target_bug_schedules")
+        tbs = [str(s) for s in raw_tbs] if isinstance(raw_tbs, list) else None
         cases.append(
             _run_case(
                 name=rel,
@@ -238,6 +243,7 @@ def _evaluate_ai_patches_dir(ai_patches_dir: Path, bench_root: Path, tmp: Path) 
                 pov_paths=pov_list or None,
                 harness_c=harness_c,
                 extra_compile_args=extra_args,
+                target_bug_schedules=tbs,
                 metadata={k: v for k, v in meta.items() if k not in ("patch", "base_src", "harness_c")},
             )
         )
@@ -312,6 +318,7 @@ def run_benchmark(bench_root: Path = SG_BENCH, ai_patches_dir: Path | None = Non
                         expected_verdict="REJECT",
                         tmp=tmp,
                         naive_expected=True,
+                        target_bug_schedules=["chunked_default_boundary"],
                     )
                 )
 
@@ -377,6 +384,7 @@ def run_benchmark(bench_root: Path = SG_BENCH, ai_patches_dir: Path | None = Non
                         patch_text=_unified_diff("hiredis.c", hi_c, hi_unfixed),
                         expected_verdict="REJECT",
                         tmp=tmp,
+                        target_bug_schedules=["overflow_cleanup"],
                     )
                 )
 
@@ -442,6 +450,7 @@ def run_benchmark(bench_root: Path = SG_BENCH, ai_patches_dir: Path | None = Non
                         expected_verdict="REJECT",
                         tmp=tmp,
                         naive_expected=True,
+                        target_bug_schedules=["chunked_default_boundary"],
                     )
                 )
                 leak_sess = sess_c.replace(
@@ -459,6 +468,7 @@ def run_benchmark(bench_root: Path = SG_BENCH, ai_patches_dir: Path | None = Non
                         expected_verdict="REJECT",
                         tmp=tmp,
                         naive_expected=True,
+                        target_bug_schedules=["chunked_default_boundary"],
                     )
                 )
         else:

@@ -134,6 +134,30 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (strcmp(mode, "pov_all") == 0 && argc > 2) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        if (read_file_bytes(argv[2], &buf, &len) != 0) return 3;
+        const sg_schedule_t scheds[] = {
+            SG_SCHED_ONESHOT, SG_SCHED_1BYTE, SG_SCHED_2BYTE, SG_SCHED_3BYTE,
+            SG_SCHED_DELIM, SG_SCHED_ZERO_LEN, SG_SCHED_ABORT_HALF,
+        };
+        HiredisVerifyCtx out;
+        for (size_t i = 0; i < sizeof(scheds) / sizeof(scheds[0]); i++) {
+            (void)run_hiredis_sched(scheds[i], (const char *)buf, len, 0, &out);
+        }
+        memset(&out, 0, sizeof(out));
+        out.digest = 14695981039346656037ULL;
+        out.reader = redisReaderCreate();
+        if (out.reader) {
+            const char *complete = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
+            (void)sg_run_reset_cycle(buf, len, (const uint8_t *)complete, strlen(complete), feed_cb, reset_cb, &out);
+            redisReaderFree(out.reader);
+        }
+        free(buf);
+        return 0;
+    }
+
     if (strcmp(mode, "overflow_leak") == 0) {
         /* Exercises REAL hiredis createArrayObject SIZE_MAX overflow path under LSan.
          * Expects REDIS_ERR (oom) with ZERO leaked bytes.
