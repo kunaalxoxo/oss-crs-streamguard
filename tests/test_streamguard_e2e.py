@@ -591,9 +591,11 @@ def test_valid_inputs_v2_distinguishes_fixed_vs_leaking_vs_broken(tmp_path: Path
         pov_paths=[pov],
         valid_inputs=[v4, v16],
     )
-    assert r_leak.verdict == "ACCEPT"
-    sg006 = [d for d in r_leak.diagnostics if d.get("rule_id") == "SG006"]
-    assert len(sg006) == 2
+    assert r_leak.verdict == "REJECT"
+    sg008 = [d for d in r_leak.confirmed_defects if d.get("rule_id") == "SG008"]
+    assert len(sg008) == 2
+    assert sg008[0]["function"] == "parse_buffer_section"
+    assert "baseline_signature" in sg008[0] and "patched_signature" in sg008[0]
 
     r_broken = verify_patch_local(
         base_src=repo,
@@ -603,3 +605,85 @@ def test_valid_inputs_v2_distinguishes_fixed_vs_leaking_vs_broken(tmp_path: Path
         valid_inputs=[v4, v16],
     )
     assert r_broken.verdict == "REJECT"
+
+
+def test_v3_sg008_unrelated_unmapped_and_worse_leak(tmp_path: Path) -> None:
+    import struct
+    from unittest.mock import patch
+
+    base_c = (
+        "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+        "#pragma clang optimize off\n"
+        "void helper_leak(size_t n) { volatile uint8_t *p = (uint8_t *)malloc(n); if (p) p[0] = 1; }\n"
+        "void parse_item(const uint8_t *data, size_t size) {\n"
+        "  if (size < 4) return;\n"
+        "  helper_leak(size);\n"
+        "}\n"
+        "#pragma clang optimize on\n"
+    )
+    # (c) Modify parse_item while leak originates in unrelated helper_leak => ACCEPT with SG006
+    mod_unrelated = base_c.replace(
+        "  if (size < 4) return;\n",
+        "  if (size < 4 || !data) return;\n",
+    )
+    # (e) Modify helper_leak so leak is strictly larger (new/worse) => REJECT SG002
+    worse_leak = base_c.replace(
+        "malloc(n)",
+        "malloc(n + 128)",
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "item.c").write_text(base_c, encoding="utf-8")
+    harness = tmp_path / "h.c"
+    harness.write_text(
+        '#include "item.c"\n#include <stdio.h>\n'
+        "int main(int argc, char **argv) {\n"
+        "  if (argc < 2) return 1;\n"
+        '  FILE *f = fopen(argv[1], "rb"); uint8_t b[64]; size_t n = f ? fread(b, 1, sizeof(b), f) : 0;\n'
+        "  if (f) fclose(f); parse_item(b, n); return 0;\n}\n",
+        encoding="utf-8",
+    )
+    v8 = tmp_path / "valid8.bin"
+    v8.write_bytes(b"ABCDEFGH")
+
+    r_unrel = verify_patch_local(
+        base_src=repo,
+        patch_path=_make_diff("item.c", base_c, mod_unrelated, tmp_path / "unrel.diff"),
+        harness_c=harness,
+        valid_inputs=[v8],
+    )
+    assert r_unrel.verdict == "ACCEPT", r_unrel.summary
+    sg6 = [d for d in r_unrel.diagnostics if d.get("rule_id") == "SG006"]
+    assert len(sg6) == 1
+    assert sg6[0]["frame_mapping"] == "unrelated_function"
+    assert sg6[0]["function"] == "helper_leak"
+
+    r_worse = verify_patch_local(
+        base_src=repo,
+        patch_path=_make_diff("item.c", base_c, worse_leak, tmp_path / "worse.diff"),
+        harness_c=harness,
+        valid_inputs=[v8],
+    )
+    assert r_worse.verdict == "REJECT"
+    assert any(d.get("rule_id") == "SG002" for d in r_worse.confirmed_defects)
+
+    # (d) Unmapped frame (e.g. unsymbolized/inlined) => ACCEPT with SG006 and frame_mapping="unmapped"
+    unmapped_sig = {
+        "sanitizer": "leak_sanitizer",
+        "top_frame": None,
+        "top_frame_file": None,
+        "top_frame_line": None,
+        "leak_bytes": 8,
+        "exit_code": 1,
+    }
+    with patch("streamguard.verifier._failure_signature", return_value=unmapped_sig):
+        r_unmap = verify_patch_local(
+            base_src=repo,
+            patch_path=_make_diff("item.c", base_c, mod_unrelated, tmp_path / "unmap.diff"),
+            harness_c=harness,
+            valid_inputs=[v8],
+        )
+    assert r_unmap.verdict == "ACCEPT", r_unmap.summary
+    sg6_u = [d for d in r_unmap.diagnostics if d.get("rule_id") == "SG006"]
+    assert len(sg6_u) == 1
+    assert sg6_u[0]["frame_mapping"] == "unmapped"

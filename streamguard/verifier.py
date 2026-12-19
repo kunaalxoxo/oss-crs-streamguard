@@ -155,9 +155,20 @@ _WRAPPER_FRAME_PREFIXES = (
 
 
 def _failure_signature(stderr: str, exit_code: int, san_kind: str | None) -> dict[str, Any]:
-    """Extract normalized failure signature (sanitizer, top frame, leak bytes, exit code)."""
-    frames = [m.group(1) for m in re.finditer(r"^\s*#\d+\s+0x[0-9a-fA-F]+\s+in\s+([^\s(]+)", stderr, re.MULTILINE)]
-    top_frame = next((f for f in frames if not f.startswith(_WRAPPER_FRAME_PREFIXES)), frames[0] if frames else None)
+    """Extract normalized failure signature (sanitizer, top frame, location, leak bytes, exit code)."""
+    frame_matches = [
+        (m.group(1), m.group(2), int(m.group(3)) if m.group(3) else None)
+        for m in re.finditer(
+            r"^\s*#\d+\s+0x[0-9a-fA-F]+\s+in\s+([^\s(]+)(?:\s+([^\s:]+):(\d+)(?::\d+)?)?",
+            stderr,
+            re.MULTILINE,
+        )
+    ]
+    chosen = next(
+        (fm for fm in frame_matches if not fm[0].startswith(_WRAPPER_FRAME_PREFIXES)),
+        frame_matches[0] if frame_matches else (None, None, None),
+    )
+    top_frame, top_file, top_line = chosen
     if top_frame is None:
         ub = re.search(r":\d+:\d+:\s+runtime error:\s+([^\n:]+)", stderr)
         if ub:
@@ -173,6 +184,8 @@ def _failure_signature(stderr: str, exit_code: int, san_kind: str | None) -> dic
     return {
         "sanitizer": san_kind,
         "top_frame": top_frame,
+        "top_frame_file": top_file,
+        "top_frame_line": top_line,
         "leak_bytes": leak_bytes,
         "exit_code": exit_code,
     }
@@ -849,6 +862,10 @@ def verify_patch_local(
         e_results: list[dict[str, Any]] = []
         confirmed: list[dict[str, Any]] = []
         comparison_rows: list[dict[str, Any]] = []
+        changed_fn_names = {
+            item.split(":", 1)[1] if ":" in item else item
+            for item in stage_b.get("changed_functions", [])
+        }
 
         for entry in pat_runs:
             sched_name = entry["schedule"]
@@ -874,6 +891,16 @@ def verify_patch_local(
                 comp_row["comparison"] = comp_reason
                 entry["baseline_comparison"] = comp_reason
                 san_kind = entry.get("sanitizer")
+                p_sig = entry.get("signature") or {}
+                b_sig = (base_entry.get("signature") if base_entry else None) or {}
+                top_frame = p_sig.get("top_frame")
+                top_file = p_sig.get("top_frame_file") or stage_a["changed_files"][0]
+                top_line = int(p_sig.get("top_frame_line") or 1)
+                frame_unmapped = (
+                    not top_frame
+                    or str(top_frame).startswith("ubsan:")
+                    or "<unknown" in str(top_frame)
+                )
                 if is_worse:
                     if san_kind == "leak_sanitizer":
                         rule_id = "SG002"
@@ -886,25 +913,53 @@ def verify_patch_local(
                             "rule_id": rule_id,
                             "defect_class": san_kind or defect_class,
                             "schedule": sched_name,
-                            "file": stage_a["changed_files"][0],
-                            "function": stage_b["changed_functions"][0] if stage_b["changed_functions"] else "",
-                            "line": 1,
+                            "file": top_file,
+                            "function": top_frame or (stage_b["changed_functions"][0] if stage_b["changed_functions"] else ""),
+                            "line": top_line,
                             "message": f"Schedule '{sched_name}' failed ({comp_reason}, exit={entry['exit_code']}, sanitizer={san_kind}): {entry['stderr_tail'][-400:].strip()}",
                             "pov_path": entry["argv"][1] if len(entry["argv"]) > 1 and Path(entry["argv"][1]).is_file() else None,
+                            "baseline_signature": b_sig,
+                            "patched_signature": p_sig,
+                        }
+                    )
+                elif not frame_unmapped and top_frame in changed_fn_names:
+                    comp_row["frame_mapping"] = "modified_function"
+                    comp_row["comparison"] = "incomplete_cleanup_in_modified_function"
+                    entry["frame_mapping"] = "modified_function"
+                    entry["baseline_comparison"] = "incomplete_cleanup_in_modified_function"
+                    confirmed.append(
+                        {
+                            "rule_id": "SG008",
+                            "defect_class": "incomplete_cleanup_in_modified_function",
+                            "schedule": sched_name,
+                            "file": top_file,
+                            "function": top_frame,
+                            "line": top_line,
+                            "message": (
+                                f"Incomplete cleanup in modified function '{top_frame}' ({top_file}:{top_line}) "
+                                f"on '{sched_name}' (baseline={b_sig}, patched={p_sig})"
+                            ),
+                            "pov_path": entry["argv"][1] if len(entry["argv"]) > 1 and Path(entry["argv"][1]).is_file() else None,
+                            "baseline_signature": b_sig,
+                            "patched_signature": p_sig,
                         }
                     )
                 else:
+                    mapping = "unmapped" if frame_unmapped else "unrelated_function"
+                    comp_row["frame_mapping"] = mapping
+                    entry["frame_mapping"] = mapping
                     diagnostics.append(
                         {
                             "rule_id": "SG006",
                             "defect_class": "preexisting_baseline_failure",
                             "schedule": sched_name,
-                            "file": stage_a["changed_files"][0],
-                            "function": stage_b["changed_functions"][0] if stage_b["changed_functions"] else "",
-                            "line": 1,
+                            "file": top_file,
+                            "function": top_frame or "",
+                            "line": top_line,
                             "status": "preexisting",
+                            "frame_mapping": mapping,
                             "confirmed": False,
-                            "message": f"Pre-existing failure on '{sched_name}' matches unpatched baseline ({comp_reason}, exit={entry['exit_code']}, sanitizer={san_kind})",
+                            "message": f"Pre-existing failure on '{sched_name}' matches unpatched baseline ({comp_reason}, frame_mapping={mapping}, exit={entry['exit_code']}, sanitizer={san_kind})",
                         }
                     )
             else:

@@ -47,6 +47,11 @@ RULE_DEFINITIONS: dict[str, dict[str, str]] = {
         "shortDescription": "Patch expands heap allocation size using an index or offset expression",
         "defaultLevel": "warning",
     },
+    "SG008": {
+        "name": "IncompleteCleanupInModifiedFunction",
+        "shortDescription": "Pre-existing sanitizer or leak failure originates inside a function modified by the patch",
+        "defaultLevel": "error",
+    },
 }
 
 
